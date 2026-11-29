@@ -142,6 +142,14 @@ def _seconds(value) -> float:
         return 0.0
 
 
+def _millis(value) -> int:
+    """Convert a timestamp hint to non-negative milliseconds."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _error_texts(error) -> list[str]:
     """Collect the text fields a limit error can hide in."""
     if isinstance(error, str):
@@ -296,6 +304,8 @@ class Watcher:
         self.probe: str = ""
         self.probed_at: float = 0.0
         self.strikes: int = 0
+        self.struck: dict[str, float] = {}
+        self.streak_at: float = 0.0
         self.seen: dict[str, bool] = {}
         self.lanes: dict[str, str] = {}
         self.refused: dict[str, set] = {}
@@ -490,28 +500,26 @@ class Watcher:
             ms=max(0, int(done - start)),
             model=_object(data.get("model")).get("id") or "",
         )
-        self._done(
-            lane,
-            data.get("finish") or "",
-            session,
-            size_of(data),
-        )
+        self._done(lane, data, session)
 
-    def _done(
-        self, lane: str, finish: str, session: str = "", size: int = 0
-    ) -> None:
-        """Count a successful request and retire a lane at its day cap."""
-        if finish == "error":
+    def _done(self, lane: str, data: dict, session: str = "") -> None:
+        """Book one finished message and retire a lane at its day cap."""
+        if data.get("finish") == "error":
             return
+
+        start = _millis(_object(data.get("time")).get("created"))
+        size = size_of(data)
 
         if lane == self.probe:
             self.probe = ""
             self.probed_at = 0.0
 
-        # A request that started on a lane we already left proves nothing
-        # about the current one, so it must not clear a wall count.
+        # A completion on the live lane clears the streak. One on a lane we
+        # already left only proves that lane served, so drop its refusal.
         if lane == self.lane:
-            self.strikes = 0
+            self._clear_strikes()
+        else:
+            self._served(lane, start)
 
         if size and session:
             self.tokens[session] = size
@@ -578,7 +586,8 @@ class Watcher:
         if lane != self.lane or not self._claim(mid):
             return
 
-        self.strikes = self.strikes + 1 if self._refused(lane) else 0
+        now = time.monotonic()
+        self._strike(lane, now)
 
         self.until = 0.0
         self.gates = 0
@@ -587,13 +596,29 @@ class Watcher:
 
         fresh = self._fresh(lane)
         self.probe = fresh
-        self.probed_at = time.monotonic() if fresh else 0.0
+        self.probed_at = now if fresh else 0.0
+        ready = (
+            self.strikes >= WALL
+            and now - self.streak_at >= settings.WATCH_WALL_SPAN
+        )
 
-        if not fresh or self.strikes >= WALL:
+        if not fresh or ready:
             self._wall(lane, session, hint)
 
         if not fresh:
             self._hold(lane, wait or reset())
+
+    def _strike(self, lane: str, now: float) -> None:
+        """Count a fresh-lane refusal, or end the streak when it served."""
+        if not self._refused(lane):
+            self._clear_strikes()
+            return
+
+        if not self.strikes:
+            self.streak_at = now
+
+        self.strikes += 1
+        self.struck[lane] = now
 
     def _refused(self, lane: str) -> bool:
         """Return True when a fresh lane failed before it had time to serve."""
@@ -604,6 +629,33 @@ class Watcher:
             and lane == self.probe
             and time.monotonic() - self.probed_at <= PROBE
         )
+
+    def _served(self, lane: str, start: int) -> None:
+        """Drop a refusal when that same lane turns out to have served."""
+        if start < self._lane_since(lane):
+            return
+
+        if self.struck.pop(lane, None) is None:
+            return
+
+        self.strikes = max(0, self.strikes - 1)
+        self.streak_at = min(self.struck.values(), default=0.0)
+
+    def _lane_since(self, lane: str) -> int:
+        """Millisecond time this lane became the active one."""
+        at = 0
+
+        for when, name in self.history:
+            if name == lane:
+                at = when
+
+        return at
+
+    def _clear_strikes(self) -> None:
+        """Forget the current refusal streak."""
+        self.strikes = 0
+        self.struck.clear()
+        self.streak_at = 0.0
 
     def _wall(self, lane: str, session: str, hint: tuple) -> None:
         """Report lanes that keep refusing after a move and offer a rescue."""
@@ -777,7 +829,7 @@ class Watcher:
         self.refused.clear()
         self.probe = ""
         self.probed_at = 0.0
-        self.strikes = 0
+        self._clear_strikes()
 
     def _hold(self, lane: str, wait: float = 0.0) -> None:
         """Pause before the next attempt, capped at one day."""
