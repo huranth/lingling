@@ -158,12 +158,6 @@ class RescueTest(unittest.TestCase):
             item.limit_now(prefix + str(index + 2), session)
             item.watcher.poll()
 
-    def aged_refusals(self, item, session, prefix):
-        """Feed refusals with a minute between the first and the last."""
-        self.refusals(item, session, prefix, settings.WATCH_WALL - 1)
-        item.watcher.streak_at -= settings.WATCH_WALL_SPAN + 1
-        self.refusals(item, session, prefix + "late-", 1)
-
     def lane_run(self, lane):
         """Lane names after one refused lane and a full wall."""
         return [lane] + [
@@ -173,7 +167,7 @@ class RescueTest(unittest.TestCase):
     def walled_child(self):
         """Build a child chat whose fresh lanes kept refusing."""
         item, _ = self.child("a607")
-        self.aged_refusals(item, "s-child", "child-429-")
+        self.refusals(item, "s-child", "child-429-")
         return item
 
     def signal(self, item, session):
@@ -263,13 +257,16 @@ class RescueTest(unittest.TestCase):
     def test_repeated_limit_offers_a_rescue(self):
         """Fresh lanes that keep refusing are a wall and offer help."""
         item = self.big()
-        self.aged_refusals(item, "s-big", "big-429-")
+        self.refusals(item, "s-big", "big-429-")
         offer = item.offer()
         moved = self.lane_run("a600")
 
         self.assertEqual(item.events.count("wall"), 1)
         self.assertEqual(offer["sessionID"], "s-big")
-        self.assertEqual(offer["messageID"], "big-429-late-2")
+        self.assertEqual(
+            offer["messageID"],
+            "big-429-" + str(settings.WATCH_WALL + 1),
+        )
         self.assertEqual(offer["error"], "Free usage limit reached.")
         self.assertEqual(offer["size"], 150000)
         self.assertNotIn("transcript", offer)
@@ -326,16 +323,7 @@ class RescueTest(unittest.TestCase):
 
         item.watcher._done(lane, new)
         self.assertEqual(item.watcher.strikes, 0)
-        self.assertEqual(item.watcher.struck, {})
-
-    def test_quick_refusals_are_not_a_wall(self):
-        """Refusals bunched into a few seconds are not a wall."""
-        item = self.big()
-        self.refusals(item, "s-big", "big-429-")
-
-        self.assertNotIn("wall", item.events)
-        self.assertFalse(Path(item.signals.recover).exists())
-        self.assertEqual(item.watcher.strikes, settings.WATCH_WALL)
+        self.assertEqual(item.watcher.struck, set())
 
     def test_old_lane_success_does_not_reset_refusals(self):
         """A completion from a lane we left says nothing about the new one."""
@@ -380,11 +368,7 @@ class RescueTest(unittest.TestCase):
         """Signals that keep coming after the moves are a wall."""
         item = self.signal_harness()
 
-        for index in range(settings.WATCH_WALL + 1):
-            # The wall needs a refusal streak that outlives the span.
-            if index == 2:
-                item.watcher.streak_at -= settings.WATCH_WALL_SPAN + 1
-
+        for _ in range(settings.WATCH_WALL + 1):
             self.signal(item, "s-sig")
             item.watcher.poll()
 
@@ -409,8 +393,7 @@ class RescueTest(unittest.TestCase):
         item = self.harness("a608", served={"a608": 50})
         item.watcher.probe = "a608n"
         item.watcher.strikes = 2
-        item.watcher.struck = {"a608n": 1.0}
-        item.watcher.streak_at = 1.0
+        item.watcher.struck = {"a608n"}
         item.watcher.hits.add("old-429")
         Path(item.signals.reset).write_text("{}", encoding="ascii")
         item.watcher.poll()
@@ -421,7 +404,6 @@ class RescueTest(unittest.TestCase):
         self.assertFalse(item.watcher.hits)
         self.assertEqual(item.watcher.probe, "")
         self.assertEqual(item.watcher.strikes, 0)
-        self.assertEqual(item.watcher.struck, {})
-        self.assertEqual(item.watcher.streak_at, 0.0)
+        self.assertEqual(item.watcher.struck, set())
         self.assertIsNone(item.watcher.soft)
         self.assertFalse(Path(item.signals.reset).exists())
