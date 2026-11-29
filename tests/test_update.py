@@ -7,7 +7,7 @@ from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from lingling import store, update
-from tests.support import temp_dir
+from tests.support import check_order, temp_dir
 
 
 class VersionTest(unittest.TestCase):
@@ -15,8 +15,7 @@ class VersionTest(unittest.TestCase):
 
     def test_numeric_and_post_releases_order_correctly(self):
         """Numeric parts and post releases sort above their older build."""
-        self.assertGreater(update.key("2.10.0"), update.key("2.9.9"))
-        self.assertGreater(update.key("2.2.0.post1"), update.key("2.2.0"))
+        check_order(self, update.key)
 
     def test_prefix_and_local_suffix_are_ignored(self):
         """A v prefix and a local build tag do not change the release."""
@@ -191,12 +190,14 @@ class ModeTest(unittest.TestCase):
 
     def test_default_and_unknown_are_auto(self):
         """Anything else, including unset, is auto."""
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LINGLING_UPDATE", None)
-            self.assertEqual(update.mode(), "auto")
+        for value in (None, "whatever"):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LINGLING_UPDATE", None)
 
-        with patch.dict(os.environ, {"LINGLING_UPDATE": "whatever"}):
-            self.assertEqual(update.mode(), "auto")
+                if value is not None:
+                    os.environ["LINGLING_UPDATE"] = value
+
+                self.assertEqual(update.mode(), "auto")
 
     def test_manifest_url_override(self):
         """The endpoint override wins over the built-in default."""

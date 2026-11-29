@@ -107,11 +107,17 @@ def _home_env(root: Path) -> dict[str, str]:
     }
 
 
+# Numeric settings the TypeScript plugins read as text.
+_NUMERIC_NAMES = (
+    "RECOVER_POLL RESCUE_WAIT RESCUE_POLL RESCUE_CHECK "
+    "RESCUE_SEEN RESCUE_TRIES RETRY_DELAY_MS TOKENS_K"
+)
+
+
 def _bridge_env(root: Path, proxy_url: str) -> dict[str, str]:
     """Values the Python watcher hands to the two TypeScript plugins."""
     parent = root.parent
-
-    return {
+    env = {
         "OPENCODE_CONFIG_DIR": str(
             root.joinpath(*settings.OPENCODE_CONFIG_HOME)
         ),
@@ -121,14 +127,6 @@ def _bridge_env(root: Path, proxy_url: str) -> dict[str, str]:
         "LINGLING_TOAST": str(settings.TOAST_MS),
         "LINGLING_FREE_LIMIT": settings.FREE_LIMIT,
         "LINGLING_RECOVER_FILE": str(parent / settings.RECOVER_NAME),
-        "LINGLING_RECOVER_POLL": str(settings.RECOVER_POLL),
-        "LINGLING_RESCUE_WAIT": str(settings.RESCUE_WAIT),
-        "LINGLING_RESCUE_POLL": str(settings.RESCUE_POLL),
-        "LINGLING_RESCUE_CHECK": str(settings.RESCUE_CHECK),
-        "LINGLING_RESCUE_SEEN": str(settings.RESCUE_SEEN),
-        "LINGLING_RESCUE_TRIES": str(settings.RESCUE_TRIES),
-        "LINGLING_RETRY_DELAY_MS": str(settings.RETRY_DELAY_MS),
-        "LINGLING_TOKENS_K": str(settings.TOKENS_K),
         "LINGLING_CLAIMED_SUFFIX": settings.CLAIMED_SUFFIX,
         "LINGLING_FAIL_EVENTS": ",".join(settings.FAIL_EVENTS),
         "LINGLING_LIMIT_MARKERS": ",".join(settings.LIMIT_MARKERS),
@@ -141,6 +139,11 @@ def _bridge_env(root: Path, proxy_url: str) -> dict[str, str]:
         "NO_PROXY": settings.NO_PROXY,
         "no_proxy": settings.NO_PROXY,
     }
+
+    for name in _NUMERIC_NAMES.split():
+        env["LINGLING_" + name] = str(getattr(settings, name))
+
+    return env
 
 
 def _env(root, proxy_url: str) -> dict[str, str]:

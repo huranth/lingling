@@ -14,30 +14,19 @@ CONFIG = settings.CONFIG_NAME
 PROFILE = settings.PROFILE_NAME
 
 # WireGuard keys Lingling keeps; every other uploaded setting is dropped.
-KEYS = {
-    ("interface", "privatekey"): "PrivateKey",
-    ("interface", "address"): "Address",
-    ("interface", "dns"): "DNS",
-    ("interface", "mtu"): "MTU",
-    ("interface", "listenport"): "ListenPort",
-    ("interface", "table"): "Table",
-    ("interface", "preup"): "PreUp",
-    ("interface", "postup"): "PostUp",
-    ("interface", "predown"): "PreDown",
-    ("interface", "postdown"): "PostDown",
-    ("peer", "publickey"): "PublicKey",
-    ("peer", "presharedkey"): "PresharedKey",
-    ("peer", "allowedips"): "AllowedIPs",
-    ("peer", "endpoint"): "Endpoint",
-    ("peer", "persistentkeepalive"): "PersistentKeepalive",
+_INTERFACE_NAMES = (
+    "PrivateKey Address DNS MTU ListenPort Table PreUp PostUp PreDown PostDown"
+)
+_PEER_NAMES = "PublicKey PresharedKey AllowedIPs Endpoint PersistentKeepalive"
+_INTERFACE_KEYS = _INTERFACE_NAMES.split()
+_PEER_KEYS = _PEER_NAMES.split()
+KEYS = {("interface", key.lower()): key for key in _INTERFACE_KEYS} | {
+    ("peer", key.lower()): key for key in _PEER_KEYS
 }
-
-REQUIRED = (
-    ("PrivateKey", "interface", "privatekey"),
-    ("Address", "interface", "address"),
-    ("PublicKey", "peer", "publickey"),
-    ("Endpoint", "peer", "endpoint"),
-    ("AllowedIPs", "peer", "allowedips"),
+_REQUIRED_NAMES = "PrivateKey Address PublicKey Endpoint AllowedIPs"
+_KEYS_BY_NAME = {name: pair for pair, name in KEYS.items()}
+REQUIRED = tuple(
+    (name, *_KEYS_BY_NAME[name]) for name in _REQUIRED_NAMES.split()
 )
 
 

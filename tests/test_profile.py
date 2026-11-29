@@ -32,21 +32,18 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile.parse(SAMPLE.replace(old, new))
 
-    def test_parse_rejects_ipv4_address(self):
-        """The tunnel address must be IPv6."""
-        self.reject("2001:db8:1:2::2/64", "192.0.2.2/24")
+    def test_parse_rejects_bad_values(self):
+        """IPv4 addresses and bad endpoint ports are refused."""
+        cases = [
+            ("2001:db8:1:2::2/64", "192.0.2.2/24"),
+            ("192.0.2.1:51820", "192.0.2.1"),
+            ("192.0.2.1:51820", "192.0.2.1:0"),
+            ("192.0.2.1:51820", "192.0.2.1:70000"),
+        ]
 
-    def test_parse_rejects_endpoint_without_port(self):
-        """An endpoint needs both host and port."""
-        self.reject("192.0.2.1:51820", "192.0.2.1")
-
-    def test_parse_rejects_port_zero(self):
-        """Port zero is not a usable remote port."""
-        self.reject("192.0.2.1:51820", "192.0.2.1:0")
-
-    def test_parse_rejects_port_above_range(self):
-        """A port above 65535 is refused at the edge."""
-        self.reject("192.0.2.1:51820", "192.0.2.1:70000")
+        for old, new in cases:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                profile.parse(SAMPLE.replace(old, new))
 
 
 class PrefixTest(unittest.TestCase):

@@ -31,7 +31,7 @@ lingling = "lingling.cli:entry"
 packages = ["lingling"]
 
 [tool.setuptools.package-data]
-lingling = ["plug/*"]
+lingling = ["plug/*", "*.env"]
 
 [tool.ruff]
 line-length = 79

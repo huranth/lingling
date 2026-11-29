@@ -7,6 +7,8 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.support import check_order
+
 ROOT = Path(__file__).resolve().parents[1]
 API_FILE = ROOT / "tools" / "update-api" / "api" / "latest.py"
 
@@ -28,8 +30,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_key_orders_numeric_parts(self):
         """Version text order is wrong; numeric order is right."""
-        self.assertGreater(API._key("2.10.0"), API._key("2.9.9"))
-        self.assertGreater(API._key("2.2.0.post1"), API._key("2.2.0"))
+        check_order(self, API._key)
 
     def test_empty_and_retired_releases_are_not_installable(self):
         """A release needs a file and must not be retired."""

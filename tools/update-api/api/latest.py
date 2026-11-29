@@ -43,22 +43,9 @@ RETIRED = {
 
 def _key(version: str) -> tuple:
     """Sortable key for the version forms this project publishes."""
-    text = (version or "").strip().lstrip("vV").split("+", 1)[0].strip()
-    post = 0
-
-    if ".post" in text:
-        text, _, tail = text.partition(".post")
-        digits = re.sub(r"\D", "", tail)
-        post = int(digits) if digits else 1
-
-    parts = []
-
-    for chunk in text.split("."):
-        digits = re.sub(r"\D", "", chunk)
-        parts.append(int(digits) if digits else 0)
-
-    parts += [0] * (3 - len(parts))
-    return (parts[0], parts[1], parts[2], 1 if post else 0, post)
+    text = (version or "").strip().lstrip("vV").split("+", 1)[0]
+    text = text.replace(".post", ".")
+    return tuple(int(part) for part in re.findall(r"\d+", text))
 
 
 def _fetch(url: str) -> bytes:
