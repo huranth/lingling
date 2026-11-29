@@ -24,6 +24,18 @@ def paint(text: object, color: str = "", tty: bool = False) -> str:
     return f"\x1b[{color}m{shown}{RESET}"
 
 
+def confirm(prompt: str, default: bool = True) -> bool:
+    """Ask a yes/no question; Enter takes the given default."""
+    try:
+        answer = input(prompt).strip().lower()
+    except EOFError:
+        return False
+
+    if not answer:
+        return default
+    return answer in ("y", "yes")
+
+
 def warn(context: str, error: object) -> None:
     """Report a handled failure on stderr rather than hiding it."""
     with suppress(OSError):

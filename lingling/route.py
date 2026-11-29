@@ -9,7 +9,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-from . import profile, proof, settings, state, term, update
+from . import profile, proof, settings, state, term
 from .pool import Pool
 from .proxy import Proxy
 from .tunnel import Tunnel
@@ -217,7 +217,6 @@ class Session:
         self.watcher: Watcher | None = None
         self.proof: subprocess.Popen | None = None
         self.child: subprocess.Popen | None = None
-        self.check: update.Check | None = None
         self.log = self.folder / settings.ROUTE_LOG
 
     def _actions(self) -> Actions:
@@ -306,14 +305,6 @@ class Session:
         self.proof = proof.spawn(self.log, self.log.stat().st_size)
         self.emit("start", lane=self.lane)
 
-    def check_update(self) -> None:
-        """Check for a newer release and schedule it after this session."""
-        self.check = update.start(self.folder)
-        update.emit(self.check)
-
-        if self.check is not None:
-            update.auto_install(self.folder, self.check.info)
-
     def launch(self):
         """Copy the plugin, build the environment, and start OpenCode."""
         if self.proxy is None:
@@ -366,7 +357,6 @@ class Session:
         """Start the session, wait for OpenCode, then clean up."""
         try:
             self.start()
-            self.check_update()
             self.child = self.launch()
             return _wait(self.child, self.proof)
         except KeyboardInterrupt:

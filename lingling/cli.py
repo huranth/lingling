@@ -64,10 +64,10 @@ def _remove(folder, args: list[str]) -> int:
             print("refusing to uninstall without --yes")
             return 1
 
-        answer = input(
-            "Remove the " + settings.NAME + " profile and tunnel? [y/N] "
-        )
-        if answer.strip().lower() not in ("y", "yes"):
+        if not term.confirm(
+            "Remove the " + settings.NAME + " profile and tunnel? [y/N] ",
+            default=False,
+        ):
             print("cancelled")
             return 0
 
@@ -130,6 +130,12 @@ def _session(args: list[str]) -> int:
         return 1
 
     folder = data_dir()
+
+    if profile.complete(folder) and not lock.owner(folder):
+        code = update.launch_prompt(folder, args)
+        if code is not None:
+            return code
+
     return _locked(folder, lambda: _start(folder, args, opencode))
 
 

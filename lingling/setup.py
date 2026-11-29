@@ -103,8 +103,7 @@ def _confirm(args: list[str]) -> bool:
         return True
 
     print()
-    answer = input("Install this profile? [Y/n] ").strip().lower()
-    return answer in ("", "y", "yes")
+    return term.confirm("Install this profile? [Y/n] ")
 
 
 def _intro() -> None:

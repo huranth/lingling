@@ -62,6 +62,14 @@ def claim(folder: str | Path) -> int:
     return 0
 
 
+def owner(folder: str | Path) -> int:
+    """Return the live pid holding the folder, or 0 when it is free."""
+    path = Path(folder) / settings.SESSION_LOCK
+    pid = _read_pid(path)
+
+    return pid if pid and _alive(pid) else 0
+
+
 def release(folder: str | Path) -> None:
     """Remove the lock only when this process still owns it."""
     path = Path(folder) / settings.SESSION_LOCK

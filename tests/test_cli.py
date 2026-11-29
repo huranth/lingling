@@ -60,6 +60,44 @@ class DispatchTest(unittest.TestCase):
         self.assertIn("pid 42", output)
 
 
+class SessionOrderTest(unittest.TestCase):
+    """Offer an update before the session lock."""
+
+    def run_session(self, owner):
+        """Run a session with the offer at the given lock owner."""
+        with (
+            temp_dir() as folder,
+            patch("lingling.cli.shutil.which", return_value="opencode"),
+            patch("lingling.cli.data_dir", return_value=Path(folder)),
+            patch("lingling.cli.profile.complete", return_value=True),
+            patch("lingling.cli.lock.owner", return_value=owner),
+            patch(
+                "lingling.cli.update.launch_prompt",
+                return_value=9,
+            ) as offer,
+            patch("lingling.cli._locked", return_value=9) as locked,
+        ):
+            code = cli.main([])
+
+        return code, offer, locked
+
+    def test_update_offer_runs_before_the_lock(self):
+        """A restarting update returns before the lock is claimed."""
+        code, offer, locked = self.run_session(0)
+
+        self.assertEqual(code, 9)
+        offer.assert_called_once()
+        locked.assert_not_called()
+
+    def test_live_session_skips_the_offer(self):
+        """Another running session must not be disturbed."""
+        code, offer, locked = self.run_session(123)
+
+        self.assertEqual(code, 9)
+        offer.assert_not_called()
+        locked.assert_called_once()
+
+
 class UninstallTest(unittest.TestCase):
     """Remove the data folder only after the checks pass."""
 

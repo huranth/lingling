@@ -46,6 +46,26 @@ class LockTest(unittest.TestCase):
 
             lock.release(folder)
 
+    def test_owner_reports_a_live_claim(self):
+        """A live claim names its process."""
+        with temp_dir() as folder:
+            self.assertEqual(lock.claim(folder), 0)
+            self.assertEqual(lock.owner(folder), os.getpid())
+
+            lock.release(folder)
+
+            self.assertEqual(lock.owner(folder), 0)
+
+    def test_owner_ignores_a_stale_claim(self):
+        """A dead pid is not a live owner."""
+        with temp_dir() as folder:
+            self.lock_path(folder).write_text(
+                "99999999",
+                encoding="ascii",
+            )
+
+            self.assertEqual(lock.owner(folder), 0)
+
     def test_release_keeps_another_owners_lock(self):
         """Only the owning process may remove the lock."""
         with temp_dir() as folder:
