@@ -64,11 +64,12 @@ Lingling starts the tunnel, picks the first unused `/64`, and opens OpenCode
 with its own local proxy. it spreads each lane to half the daily allowance
 before moving. a free limit spends the lane and moves to a fresh one. if that
 fresh lane hits the limit too, the limit follows the session, not the address,
-so Lingling stops there. the lane stays in place for the new session and
-Lingling opens a fresh root session with the current chat context first. if
-that fresh session is rejected too, it falls back to a summary handoff. the old
-chat stays as a backup; the new session opens in the same folder with the model
-and effort you picked. spent lanes reset at `00:00 UTC`.
+so Lingling stops there and burns no more lanes. the lane stays in place for
+the new session and Lingling opens a fresh root session with the current chat
+context first. if that fresh session is rejected too, it falls back to a
+summary handoff. the old chat stays as a backup; the new session opens in the
+same folder with the model and effort you picked. spent lanes reset at
+`00:00 UTC`.
 
 the proof log sits in the data folder -- `%TEMP%\lingling-data\route.log`
 by default.

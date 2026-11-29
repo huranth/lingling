@@ -283,6 +283,24 @@ class RescueTest(unittest.TestCase):
         self.assertEqual(item.events.count("wall"), 1)
         self.stopped(item, "a607")
 
+    def test_walled_lane_stops_rotating(self):
+        """A poisoned session stays put even after the probe window passes."""
+        item = self.big()
+        item.limit_now("big-429-2", "s-big")
+        item.watcher.poll()
+
+        self.walled(item, "s-big", "big-429-2")
+        self.stopped(item, "a600")
+
+        # The dialog is still open; a later limit must not burn another lane.
+        item.watcher.probed_at -= settings.WATCH_PROBE + 1
+        item.limit_now("big-429-3", "s-big")
+        item.watcher.poll()
+
+        self.assertEqual(item.events.count("wall"), 1)
+        self.stopped(item, "a600")
+        self.assertEqual(item.watcher.lane, "a600n")
+
     def test_late_limit_after_service_is_not_a_wall(self):
         """A limit minutes into a fresh lane is that lane's own quota."""
         item = self.big()

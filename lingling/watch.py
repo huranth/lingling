@@ -570,6 +570,11 @@ class Watcher:
         self.gates = 0
         self.emit("limit", lane=lane, note=message)
 
+        # A poisoned session stays put; moving it again only burns fresh
+        # addresses while the rescue offer waits.
+        if session and session in self.walls:
+            return
+
         # The limit followed the session across the lane change. Keep this
         # lane for the fresh session and stop moving.
         if self._refused(lane):
@@ -604,11 +609,9 @@ class Watcher:
 
         self.emit("wall", lane=lane, note=message)
 
-        if not self.signals.recover or not session:
-            return
-
-        self.walls[session] = time.monotonic()
-        self._offer(session, mid, message)
+        if session:
+            self.walls[session] = time.monotonic()
+            self._offer(session, mid, message)
 
     def _spend_lane(self, lane: str) -> None:
         """Retire a limited lane, reporting a state write failure."""
