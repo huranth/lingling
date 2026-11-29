@@ -1,4 +1,4 @@
-"""Watch the OpenCode database and move a walled session to a free lane."""
+"""Watch the OpenCode database and move a limited session to a fresh lane."""
 
 import json
 import os
@@ -290,7 +290,8 @@ class Watcher:
         self.thread: threading.Thread | None = None
         self.tokens: dict[str, int] = {}
         self.walls: dict[str, float] = {}
-        self.walled: set[str] = set()
+        self.hits: set[str] = set()
+        self.probe: str = ""
         self.seen: dict[str, bool] = {}
         self.lanes: dict[str, str] = {}
         self.refused: dict[str, set] = {}
@@ -499,6 +500,9 @@ class Watcher:
         if finish == "error":
             return
 
+        if lane == self.probe:
+            self.probe = ""
+
         if size and session:
             self.tokens[session] = size
 
@@ -530,7 +534,7 @@ class Watcher:
     def _limit(
         self, lane: str, hint: tuple, session: str, message: str
     ) -> None:
-        """Count distinct failures and offer a rescue at the strike limit."""
+        """Count distinct failures and act once the strike limit is reached."""
         if lane != self.lane:
             return
 
@@ -545,40 +549,57 @@ class Watcher:
         if len(seen) < STRIKE:
             return
 
-        self._wall(lane, self._root(session) or session, (mid, wait, message))
+        self._hit(lane, self._root(session) or session, (mid, wait, message))
 
-    def _wall(self, lane: str, session: str, hint: tuple) -> None:
-        """Break any cooldown and handle one real free-limit wall."""
+    def _hit(self, lane: str, session: str, hint: tuple) -> None:
+        """Rotate off a limit; name a wall only if the limit survives."""
         mid, wait, message = hint
 
-        if mid and mid in self.walled:
+        if lane != self.lane:
             return
-        if session and session in self.walls:
+        if mid and mid in self.hits:
             return
         if mid:
-            self.walled.add(mid)
+            self.hits.add(mid)
 
-        # A fresh message id gets a fresh address, even during a cooldown.
+        # Service that resumes on the next lane was a limit, not a wall.
+        survived = bool(self.probe) and lane == self.probe
         self.until = 0.0
         self.gates = 0
+        self._spend_lane(lane)
 
-        if not self.signals.recover or not session:
-            self._hold(lane, wait)
+        if survived:
+            self._wall(lane, session, hint)
+        else:
+            self.emit("limit", lane=lane, note=message)
+
+        fresh = self._fresh(lane)
+        self.probe = fresh
+
+        if fresh:
+            return
+        if not survived:
+            self._wall(lane, session, hint)
+
+        self._hold(lane, wait or reset())
+
+    def _wall(self, lane: str, session: str, hint: tuple) -> None:
+        """Report a limit that survived a lane change and offer a rescue."""
+        mid, _, message = hint
+
+        if session and session in self.walls:
             return
 
-        self._spend_lane(lane)
-        fresh = self._fresh(lane)
+        self.emit("wall", lane=lane, note=message)
 
-        if not fresh:
-            self._hold(lane, wait or reset())
+        if not self.signals.recover or not session:
             return
 
         self.walls[session] = time.monotonic()
         self._offer(session, mid, message)
-        self.emit("wall", lane=fresh, note=message)
 
     def _spend_lane(self, lane: str) -> None:
-        """Retire a walled lane, reporting a state write failure."""
+        """Retire a limited lane, reporting a state write failure."""
         if not self.spend:
             return
 
@@ -730,8 +751,9 @@ class Watcher:
         self.served.clear()
         self.tokens.clear()
         self.walls.clear()
-        self.walled.clear()
+        self.hits.clear()
         self.refused.clear()
+        self.probe = ""
 
     def _hold(self, lane: str, wait: float = 0.0) -> None:
         """Pause before the next attempt, capped at one day."""
@@ -762,7 +784,7 @@ class Watcher:
             _seconds(data.get("retryAfterMs")),
             str(data.get("message") or ""),
         )
-        self._wall(self.lane, self._root(session) or session, hint)
+        self._hit(self.lane, self._root(session) or session, hint)
 
     def _due(self) -> None:
         """Run whichever timer expired: cooldown, soft move, or day cap."""

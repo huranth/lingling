@@ -5,7 +5,7 @@ follow an IP, a request size, or one session record. a new session sometimes
 keeps working when an old one is stuck.
 
 Lingling spreads requests across the `/64`s of your own Route64 tunnel. it
-moves a lane at half the day's allowance, before the wall, so one bucket never
+moves a lane at half the day's allowance, before the limit, so one bucket never
 stops the session. OpenCode keeps the same local window the whole time.
 
 ## Needs
@@ -62,10 +62,11 @@ lingling
 
 Lingling starts the tunnel, picks the first unused `/64`, and opens OpenCode
 with its own local proxy. it spreads each lane to half the daily allowance
-before moving. a free-limit wall spends the walled lane and moves to a fresh
-one. OpenCode can mark one session as used while a new session still works, so
-Lingling opens a fresh root session with the current chat context first. if
-that fresh session is rejected too, it falls back to a summary handoff. the old
+before moving. a free limit spends the lane and moves to a fresh one. a limit
+that survives the move is a wall: by then OpenCode has marked the session as
+used while a new address still works, so Lingling opens a fresh root session
+with the current chat context first. if that fresh session is rejected too, it
+falls back to a summary handoff. the old
 chat stays as a backup; the new session opens in the same folder with the model
 and effort you picked. spent lanes reset at `00:00 UTC`.
 
