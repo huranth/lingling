@@ -73,7 +73,7 @@ the proof log sits in the data folder -- `%TEMP%\lingling-data\route.log`
 by default.
 
 every path, name, timing, and color can be overridden with a `LINGLING_*`
-environment variable; defaults live in `lingling/settings.py`.
+environment variable; defaults live in `lingling/defaults.env`.
 
 ## Commands
 
