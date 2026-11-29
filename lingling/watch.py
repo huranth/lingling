@@ -16,6 +16,8 @@ from . import settings, store, term
 LIMIT = settings.FREE_LIMIT
 PAUSE = settings.WATCH_PAUSE
 STRIKE = settings.WATCH_STRIKE
+WALL = settings.WATCH_WALL
+PROBE = settings.WATCH_PROBE
 SOFT = settings.WATCH_SOFT
 DAY = settings.WATCH_DAY
 GATE = settings.WATCH_GATE
@@ -292,6 +294,8 @@ class Watcher:
         self.walls: dict[str, float] = {}
         self.hits: set[str] = set()
         self.probe: str = ""
+        self.probed_at: float = 0.0
+        self.strikes: int = 0
         self.seen: dict[str, bool] = {}
         self.lanes: dict[str, str] = {}
         self.refused: dict[str, set] = {}
@@ -502,6 +506,12 @@ class Watcher:
 
         if lane == self.probe:
             self.probe = ""
+            self.probed_at = 0.0
+
+        # A request that started on a lane we already left proves nothing
+        # about the current one, so it must not clear a wall count.
+        if lane == self.lane:
+            self.strikes = 0
 
         if size and session:
             self.tokens[session] = size
@@ -551,40 +561,52 @@ class Watcher:
 
         self._hit(lane, self._root(session) or session, (mid, wait, message))
 
+    def _claim(self, mid: str) -> bool:
+        """Return True for a new limit message and remember it."""
+        if not mid:
+            return True
+        if mid in self.hits:
+            return False
+
+        self.hits.add(mid)
+        return True
+
     def _hit(self, lane: str, session: str, hint: tuple) -> None:
-        """Rotate off a limit; name a wall only if the limit survives."""
+        """Rotate off a limit; call a wall once fresh lanes keep refusing."""
         mid, wait, message = hint
 
-        if lane != self.lane:
+        if lane != self.lane or not self._claim(mid):
             return
-        if mid and mid in self.hits:
-            return
-        if mid:
-            self.hits.add(mid)
 
-        # Service that resumes on the next lane was a limit, not a wall.
-        survived = bool(self.probe) and lane == self.probe
+        self.strikes = self.strikes + 1 if self._refused(lane) else 0
+
         self.until = 0.0
         self.gates = 0
         self._spend_lane(lane)
-
-        if survived:
-            self._wall(lane, session, hint)
-        else:
-            self.emit("limit", lane=lane, note=message)
+        self.emit("limit", lane=lane, note=message)
 
         fresh = self._fresh(lane)
         self.probe = fresh
+        self.probed_at = time.monotonic() if fresh else 0.0
 
-        if fresh:
-            return
-        if not survived:
+        if not fresh or self.strikes >= WALL:
             self._wall(lane, session, hint)
 
-        self._hold(lane, wait or reset())
+        if not fresh:
+            self._hold(lane, wait or reset())
+
+    def _refused(self, lane: str) -> bool:
+        """Return True when a fresh lane failed before it had time to serve."""
+        # A lane that served before its limit just ran out of quota and says
+        # nothing about the next lane; only an immediate refusal counts.
+        return (
+            bool(self.probe)
+            and lane == self.probe
+            and time.monotonic() - self.probed_at <= PROBE
+        )
 
     def _wall(self, lane: str, session: str, hint: tuple) -> None:
-        """Report a limit that survived a lane change and offer a rescue."""
+        """Report lanes that keep refusing after a move and offer a rescue."""
         mid, _, message = hint
 
         if session and session in self.walls:
@@ -754,6 +776,8 @@ class Watcher:
         self.hits.clear()
         self.refused.clear()
         self.probe = ""
+        self.probed_at = 0.0
+        self.strikes = 0
 
     def _hold(self, lane: str, wait: float = 0.0) -> None:
         """Pause before the next attempt, capped at one day."""

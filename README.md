@@ -62,9 +62,10 @@ lingling
 
 Lingling starts the tunnel, picks the first unused `/64`, and opens OpenCode
 with its own local proxy. it spreads each lane to half the daily allowance
-before moving. a free limit spends the lane and moves to a fresh one. a limit
-that survives the move is a wall: by then OpenCode has marked the session as
-used while a new address still works, so Lingling opens a fresh root session
+before moving. a free limit spends the lane and moves to a fresh one. a lane
+that refuses again within seconds never served anything, so it counts as a
+refusal; three in a row is a wall. by then every address is blocked while
+OpenCode has marked the session as used, so Lingling opens a fresh root session
 with the current chat context first. if that fresh session is rejected too, it
 falls back to a summary handoff. the old
 chat stays as a backup; the new session opens in the same folder with the model
