@@ -216,6 +216,22 @@ class RescueTest(unittest.TestCase):
         """One free limit spends the lane and moves, but is not a wall."""
         self.moved(self.limited("a600"), "a600")
 
+    def test_success_after_a_limit_clears_the_check(self):
+        """A served request on the new lane proves the limit was not a wall."""
+        item = self.limited("a600")
+        now = int(time.time() * settings.MS_SECOND)
+        item.row("ok-2", "s-one", now, item.success(now, {"input": 1000}))
+        item.watcher.poll()
+
+        self.assertEqual(item.watcher.probe, "")
+
+        item.limit_now("one-429-2", "s-one")
+        item.watcher.poll()
+
+        self.assertNotIn("wall", item.events)
+        self.assertFalse(Path(item.signals.recover).exists())
+        self.assertEqual(item.rotated, ["a600", "a600n"])
+
     def test_repeated_limit_offers_a_rescue(self):
         """A limit that survives a lane change is a wall and offers help."""
         item = self.big()
