@@ -845,15 +845,11 @@ class Watcher:
 
     def _move(self, old: str, wait: bool = True) -> None:
         """Rotate the proxy and remember the new lane."""
-        next_lane = self.rotate(old) if self.rotate else None
-
-        if not next_lane or next_lane == old:
-            if wait and old == self.lane:
-                self._hold(old, reset())
+        if self._fresh(old):
             return
 
-        self.lane = next_lane
-        self.history.append((int(time.time() * settings.MS_SECOND), next_lane))
+        if wait and old == self.lane:
+            self._hold(old, reset())
 
     def _clear(self, lane: str) -> None:
         """Forget per-lane windows after a successful request."""
