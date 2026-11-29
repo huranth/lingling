@@ -843,9 +843,6 @@ class Watcher:
         if not self.pending:
             return
 
-        if not self.pending:
-            return
-
         lane, due = self.pending
 
         if now < due:
