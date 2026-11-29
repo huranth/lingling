@@ -1,5 +1,8 @@
+"""Command line entry: pick a command, then hand it the data folder."""
+
 import shutil
 import sys
+from collections.abc import Callable
 
 from . import (
     __version__,
@@ -7,44 +10,53 @@ from . import (
     lock,
     profile,
     route,
-    setup,
     settings,
+    setup,
+    term,
     tunnel,
     update,
 )
 
-HELP = f"""{settings.APP} -- OpenCode over local {settings.NETWORK} tunnels
+HELP = "\n".join(
+    (
+        f"{settings.APP} -- OpenCode over local {settings.NETWORK} tunnels",
+        "",
+        f"    {settings.APP}                 start a session",
+        f"    {settings.APP} setup           set up or replace your "
+        f"{settings.NETWORK} profile",
+        f"    {settings.APP} setup --reset   remove the old profile,",
+        "then run setup again",
+        f"    {settings.APP} update          install the newest build",
+        f"    {settings.APP} uninstall       remove the profile and tunnel",
+        "",
+        "The first launch runs setup automatically.",
+        "",
+    )
+)
 
-    {settings.APP}                 start a session
-    {settings.APP} setup           set up or replace your {settings.NETWORK} profile
-    {settings.APP} setup --reset   remove the old profile and run setup again
-    {settings.APP} update          install the newest {settings.APP}
-    {settings.APP} uninstall       remove the profile and tunnel
 
-The first launch runs setup automatically.
-"""
-
-
-def _busy(other):
+def _busy(other: int) -> int:
+    """Tell the user another session holds the lock."""
     running = f" (pid {other})" if other > 0 else ""
     print(settings.APP + " is already running" + running)
     return 1
 
 
-def _uninstall(args):
-    folder = data_dir()
+def _locked(folder, work: Callable[[], int]) -> int:
+    """Run work under the session lock, or report the current owner."""
     other = lock.claim(folder)
 
     if other:
         return _busy(other)
 
     try:
-        return _remove(folder, args)
+        return work()
     finally:
         lock.release(folder)
 
 
-def _remove(folder, args):
+def _remove(folder, args: list[str]) -> int:
+    """Confirm, remove the tunnel, then delete the data folder."""
     data = profile.load(folder)
 
     if "--yes" not in args:
@@ -52,7 +64,9 @@ def _remove(folder, args):
             print("refusing to uninstall without --yes")
             return 1
 
-        answer = input("Remove the " + settings.NAME + " profile and tunnel? [y/N] ")
+        answer = input(
+            "Remove the " + settings.NAME + " profile and tunnel? [y/N] "
+        )
         if answer.strip().lower() not in ("y", "yes"):
             print("cancelled")
             return 0
@@ -61,71 +75,88 @@ def _remove(folder, args):
         try:
             tunnel.uninstall(data["service"], folder)
         except Exception as exc:
-            print("Could not remove the tunnel: " + str(exc))
+            term.warn("tunnel removal", exc)
 
-    shutil.rmtree(folder, ignore_errors=True)
+    try:
+        shutil.rmtree(folder)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        term.warn("data folder removal", exc)
+        return 1
 
     print(settings.NAME + " profile removed.")
-    print("Remove the package with: " + settings.PIP + " uninstall " + settings.PACKAGE)
+    print(
+        "Remove the package with: "
+        + settings.PIP
+        + " uninstall "
+        + settings.PACKAGE
+    )
     return 0
 
 
-def _setup(args):
+def _uninstall(args: list[str]) -> int:
+    """Remove the saved profile and tunnel for this data folder."""
     folder = data_dir()
-    other = lock.claim(folder)
-
-    if other:
-        return _busy(other)
-
-    try:
-        return setup.command(args)
-    finally:
-        lock.release(folder)
+    return _locked(folder, lambda: _remove(folder, args))
 
 
-def main(argv):
-    args = list(argv)
+def _setup(args: list[str]) -> int:
+    """Run setup while holding the session lock."""
+    folder = data_dir()
+    return _locked(folder, lambda: setup.command(args))
 
-    if args and args[0] in ("setup", "--setup"):
-        return _setup(args[1:])
-    if args and args[0] in ("update", "--update"):
-        return update.update_command(args[1:])
-    if args and args[0] in ("uninstall", "--uninstall"):
-        return _uninstall(args[1:])
-    if args and args[0] in ("--version", "-v"):
-        print(settings.APP + " " + __version__)
-        update.cached_hint(data_dir())
-        return 0
-    if args and args[0] in ("--help", "-h"):
-        print(HELP)
-        return 0
 
+def _start(folder, args: list[str], opencode: str) -> int:
+    """Run setup first when needed, then start the session."""
+    if not profile.complete(folder) and not setup.run(folder):
+        return 1
+
+    return route.run(folder, args, opencode)
+
+
+def _session(args: list[str]) -> int:
+    """Find OpenCode and start a session."""
     opencode = shutil.which(settings.OPENCODE)
+
     if opencode is None:
         print(
-            settings.APP + ": couldn't find `"
-            + settings.OPENCODE + "` on your PATH."
+            settings.APP
+            + ": couldn't find `"
+            + settings.OPENCODE
+            + "` on your PATH."
         )
         print("Install it first: " + settings.OPENCODE_URL)
         return 1
 
     folder = data_dir()
-    other = lock.claim(folder)
-
-    if other:
-        return _busy(other)
-
-    try:
-        if not profile.complete(folder):
-            if not setup.run(folder):
-                return 1
-
-        return route.run(folder, args, opencode)
-    finally:
-        lock.release(folder)
+    return _locked(folder, lambda: _start(folder, args, opencode))
 
 
-def entry():
+def main(argv: list[str]) -> int:
+    """Dispatch one command line and return its exit code."""
+    args = list(argv)
+    first = args[0] if args else ""
+
+    if first in ("setup", "--setup"):
+        return _setup(args[1:])
+    if first in ("update", "--update"):
+        return update.update_command(args[1:])
+    if first in ("uninstall", "--uninstall"):
+        return _uninstall(args[1:])
+    if first in ("--version", "-v"):
+        print(settings.APP + " " + __version__)
+        update.cached_hint(data_dir())
+        return 0
+    if first in ("--help", "-h"):
+        print(HELP)
+        return 0
+
+    return _session(args)
+
+
+def entry() -> None:
+    """Console entry point: turn a closed session into exit code 130."""
     try:
         sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:

@@ -1,11 +1,17 @@
+"""Watch the OpenCode database and move a walled session to a free lane."""
+
 import json
 import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
-from . import settings
+from . import settings, store, term
 
 LIMIT = settings.FREE_LIMIT
 PAUSE = settings.WATCH_PAUSE
@@ -15,34 +21,78 @@ DAY = settings.WATCH_DAY
 GATE = settings.WATCH_GATE
 LONG = settings.WATCH_LONG
 CEIL = settings.WATCH_MAX
+MARKERS = tuple(m.lower() for m in settings.LIMIT_MARKERS if m)
+
+# OpenCode owns this schema; the queries are fixed strings with bound values.
+SQL_ROWS = (
+    "select rowid, id, session_id, time_created, time_updated, data "
+    "from session_message where type = 'assistant' "
+    "and (rowid > ? or time_updated > ?) order by rowid"
+)
+SQL_LATEST = "select max(rowid), max(time_updated) from session_message"
+SQL_PARENT = "select parent_id from session_v2 where id = ?"
+SQL_RECENT = (
+    "select data from session_message where session_id = ? "
+    "and type = 'assistant' order by rowid desc limit ?"
+)
 
 
-def clock(ms):
+@dataclass(frozen=True)
+class Signals:
+    """Paths the OpenCode plugin writes to ask for action."""
+
+    switch: str = ""
+    recover: str = ""
+    reset: str = ""
+
+
+@dataclass(frozen=True)
+class Actions:
+    """What the watcher calls when a lane finishes, fails, or resets."""
+
+    emit: Callable[..., None]
+    rotate: Callable[[str], str | None] | None = None
+    spend: Callable[[str], None] | None = None
+    count: Callable[[str], int] | None = None
+    reset: Callable[[], None] | None = None
+    signals: Signals = Signals()
+
+
+def clock(value: int) -> str:
+    """Format a millisecond timestamp for the proof log."""
     try:
-        return datetime.fromtimestamp(ms / settings.MS_SECOND).strftime(settings.CLOCK_FORMAT)
+        return datetime.fromtimestamp(value / settings.MS_SECOND).strftime(
+            settings.CLOCK_FORMAT
+        )
     except (OSError, OverflowError, TypeError, ValueError):
         return ""
 
 
-def span(seconds):
+def span(seconds: float) -> str:
+    """Render a duration in the largest useful unit."""
     seconds = max(0, int(seconds))
     hour = settings.SECONDS_HOUR
     minute = settings.SECONDS_MINUTE
 
     if seconds >= hour:
-        return str(seconds // hour) + "h " + str((seconds % hour) // minute) + "m"
+        return (
+            str(seconds // hour) + "h " + str((seconds % hour) // minute) + "m"
+        )
     if seconds >= minute:
         return str(seconds // minute) + "m " + str(seconds % minute) + "s"
+
     return str(seconds) + "s"
 
 
-def reset():
+def reset() -> float:
+    """Seconds until the next UTC midnight, plus a small settle margin."""
     day = settings.SECONDS_DAY
     now = time.time()
     return day - (now % day) + settings.RESET_SLACK
 
 
-def size_of(data):
+def size_of(data: dict) -> int:
+    """Prompt tokens a message used: input plus cache reads."""
     tokens = data.get("tokens") or {}
 
     if not isinstance(tokens, dict):
@@ -59,55 +109,203 @@ def size_of(data):
         return 0
 
 
-def wait_of(data):
-    error = data.get("error") or {}
-    wait = error.get("retryAfterMs") if isinstance(error, dict) else 0
+def _object(value) -> dict:
+    """Return a dict value or an empty one."""
+    return value if isinstance(value, dict) else {}
 
-    if not wait:
-        retry = data.get("retry")
-        if isinstance(retry, dict):
-            error = retry.get("error")
-            if isinstance(error, dict):
-                wait = error.get("retryAfterMs") or 0
 
+def _message(raw) -> dict:
+    """Parse one message payload, tolerating invalid JSON."""
     try:
-        return max(0.0, float(wait)) / settings.MS_SECOND
+        return _object(json.loads(raw))
+    except (TypeError, ValueError):
+        return {}
+
+
+def _json_object(text: str) -> dict:
+    """Parse a JSON object, or return an empty one."""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+
+    return data if isinstance(data, dict) else {}
+
+
+def _seconds(value) -> float:
+    """Convert a millisecond hint to non-negative seconds."""
+    try:
+        return max(0.0, float(value or 0)) / settings.MS_SECOND
     except (TypeError, ValueError):
         return 0.0
 
 
-class Watcher:
-    def __init__(self, root, lane, emit, rotate=None, spend=None,
-                 count=None, served=None, switch_file=None,
-                 recover_file=None, reset_file=None, reset=None):
-        self.path = os.path.join(root, *settings.OPENCODE_DB)
-        self.switch_file = str(switch_file) if switch_file else ""
-        self.recover = str(recover_file) if recover_file else ""
-        self.reset_file = str(reset_file) if reset_file else ""
-        self.reset_route = reset
-        self.lane = lane
-        self.emit = emit
-        self.rotate = rotate
-        self.spend = spend
-        self.count = count
-        self.served = dict(served or {})
-        self.tokens = {}
-        self.walls = {}
-        self.walled = set()
-        self.stop_event = threading.Event()
-        self.thread = None
-        self.seen = {}
-        self.lanes = {}
-        self.refused = {}
-        self.pending = None
-        self.soft = None
-        self.until = 0.0
-        self.gates = 0
-        self.history = [(int(time.time() * settings.MS_SECOND), lane)]
-        self.since = 0
-        self.updated = 0
+def _error_texts(error) -> list[str]:
+    """Collect the text fields a limit error can hide in."""
+    if isinstance(error, str):
+        return [error]
+    if not isinstance(error, dict):
+        return []
 
-    def _lane_at(self, start):
+    texts = []
+
+    for slot in (error, _object(error.get("data"))):
+        for key in ("message", "type"):
+            value = slot.get(key)
+
+            if isinstance(value, str) and value:
+                texts.append(value)
+
+    return texts
+
+
+def _has_limit(text: str) -> bool:
+    """Return True when text names a free-plan wall in known wording."""
+    if not text:
+        return False
+
+    if any(marker and marker in text for marker in MARKERS):
+        return True
+
+    return "free" in text and any(
+        word in text for word in ("limit", "exceed", "usage")
+    )
+
+
+def is_limit_error(error) -> bool:
+    """Return True when an OpenCode error is the free-plan wall."""
+    if not error:
+        return False
+    if isinstance(error, str):
+        return _has_limit(error.lower())
+    if not isinstance(error, dict):
+        return False
+    if error.get("type") == LIMIT:
+        return True
+
+    return _has_limit("\n".join(_error_texts(error)).lower())
+
+
+def _candidates(data: dict) -> list:
+    """Every error slot a message can carry."""
+    found = []
+
+    if data.get("error"):
+        found.append(data["error"])
+
+    retry = data.get("retry")
+
+    if isinstance(retry, dict) and retry.get("error"):
+        found.append(retry["error"])
+
+    return found
+
+
+def _fallback(data: dict) -> tuple:
+    """Catch free-limit text that arrived outside the typed error field."""
+    if data.get("finish") != "error":
+        return None, ""
+
+    try:
+        blob = json.dumps(data).lower()
+    except (TypeError, ValueError):
+        return None, ""
+
+    if not _has_limit(blob):
+        return None, ""
+
+    candidates = _candidates(data)
+    first = candidates[0] if candidates else None
+
+    if isinstance(first, dict):
+        return first, str(first.get("message") or blob[:300])
+
+    return True, blob[:300]
+
+
+def find_limit(data: dict | None) -> tuple:
+    """Return (error, message) when this message hit the free wall."""
+    if not isinstance(data, dict):
+        return None, ""
+
+    for error in _candidates(data):
+        if not is_limit_error(error):
+            continue
+        if isinstance(error, dict):
+            return error, str(error.get("message") or "")
+        return error, str(error)
+
+    return _fallback(data)
+
+
+def wait_of(data: dict) -> float:
+    """Seconds a provider asked us to wait, from either error slot."""
+    error = data.get("error")
+    wait = error.get("retryAfterMs") if isinstance(error, dict) else 0
+
+    if not wait:
+        retry = data.get("retry")
+
+        if isinstance(retry, dict):
+            inner = retry.get("error")
+            wait = inner.get("retryAfterMs") if isinstance(inner, dict) else 0
+
+    return _seconds(wait)
+
+
+def _cooldown(wait: float, gates: int) -> float:
+    """How long to hold: provider hint, gate, then a full day."""
+    if wait > LONG:
+        return wait
+    if wait > 0:
+        return max(wait, GATE)
+    if gates >= settings.WATCH_GATES:
+        return reset()
+
+    return GATE
+
+
+class Watcher:
+    """Follow OpenCode's message table and keep the session on a live lane."""
+
+    def __init__(
+        self,
+        root,
+        lane: str,
+        actions: Actions,
+        served: dict | None = None,
+    ) -> None:
+        """Start from one lane with the counts carried between runs."""
+        self.path = os.path.join(root, *settings.OPENCODE_DB)
+        self.signals = actions.signals
+        self.lane = lane
+        self.actions = actions
+        self.emit = actions.emit
+        self.rotate = actions.rotate
+        self.spend = actions.spend
+        self.count = actions.count
+        self.reset_route = actions.reset
+        self.served: dict[str, int] = dict(served or {})
+        self.stop_event = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.tokens: dict[str, int] = {}
+        self.walls: dict[str, float] = {}
+        self.walled: set[str] = set()
+        self.seen: dict[str, bool] = {}
+        self.lanes: dict[str, str] = {}
+        self.refused: dict[str, set] = {}
+        self.pending: tuple[str, float] | None = None
+        self.soft: tuple[str, float] | None = None
+        self.until: float = 0.0
+        self.gates: int = 0
+        self.history: list[tuple[int, str]] = [
+            (int(time.time() * settings.MS_SECOND), lane)
+        ]
+        self.since: int = 0
+        self.updated: int = 0
+
+    def _lane_at(self, start: int) -> str:
+        """Return the lane that was active at a message start time."""
         lane = self.history[0][1]
 
         for at, name in self.history:
@@ -117,7 +315,8 @@ class Watcher:
 
         return lane
 
-    def start(self):
+    def start(self) -> None:
+        """Read the current cursor and begin polling in a daemon thread."""
         self.since, self.updated = self._latest()
 
         if self.served.get(self.lane, 0) >= SOFT:
@@ -126,162 +325,177 @@ class Watcher:
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
-    def stop(self):
+    def stop(self) -> None:
+        """Stop the poll thread, then read anything left in the log."""
         self.stop_event.set()
+
         if self.thread:
             self.thread.join(timeout=settings.WATCH_JOIN)
+
         self.poll()
 
-    def poll(self):
+    def poll(self) -> None:
+        """Read new messages, handle signals, then act on due timers."""
         self._reset_signal()
         self._signal()
         rows = self._rows()
 
         for row in rows:
-            try:
-                self._show(row)
-            except Exception:
-                if len(row) > 1:
-                    self.seen[row[1]] = True
+            self._show_guarded(row)
 
         if rows:
-            self.since = max(self.since, max(row[0] for row in rows))
-            self.updated = max(
-                self.updated,
-                max((row[4] or 0) for row in rows),
-            )
+            self._advance(rows)
 
         self._due()
 
-    def _loop(self):
+    def _show_guarded(self, row) -> None:
+        """Render one row, remembering it even when parsing fails."""
+        try:
+            self._show(row)
+        except (KeyError, TypeError, ValueError) as exc:
+            term.warn("watch row", exc)
+
+            if len(row) > 1:
+                self.seen[row[1]] = True
+
+    def _advance(self, rows) -> None:
+        """Move the cursor past every row just read."""
+        self.since = max(self.since, max(row[0] for row in rows))
+        self.updated = max(
+            self.updated,
+            max((row[4] or 0) for row in rows),
+        )
+
+    def _loop(self) -> None:
+        """Poll until stop, reporting a repeated failure only once."""
+        last = ""
+
         while not self.stop_event.is_set():
             try:
                 self.poll()
-            except Exception:
-                pass
+                last = ""
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                text = str(exc)
+
+                if text != last:
+                    term.warn("watch", exc)
+                    last = text
+
             self.stop_event.wait(settings.WATCH_POLL)
 
     def _open(self):
+        """Open the OpenCode database read-only, or None when unavailable."""
         try:
             return sqlite3.connect(
-                f"file:{self.path}?mode=ro", uri=True, timeout=settings.WATCH_TIMEOUT
+                f"file:{self.path}?mode=ro",
+                uri=True,
+                timeout=settings.WATCH_TIMEOUT,
             )
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            term.warn("watch database", exc)
             return None
 
     def _rows(self):
+        """Read assistant messages newer than either cursor."""
         con = self._open()
 
         if con is None:
             return []
 
         try:
-            rows = con.execute(
-                "select rowid, id, session_id, time_created, time_updated, data "
-                "from session_message "
-                "where type = 'assistant' "
-                "and (rowid > ? or time_updated > ?) "
-                "order by rowid",
-                (self.since, self.updated),
-            ).fetchall()
-        except sqlite3.Error:
+            return con.execute(SQL_ROWS, (self.since, self.updated)).fetchall()
+        except sqlite3.Error as exc:
+            term.warn("watch query", exc)
             return []
         finally:
             con.close()
 
-        return rows
-
-    def _latest(self):
+    def _latest(self) -> tuple[int, int]:
+        """Return the highest row id and update time in the database."""
         con = self._open()
 
         if con is None:
             return 0, 0
 
         try:
-            row = con.execute(
-                "select max(rowid), max(time_updated) from session_message"
-            ).fetchone()
+            row = con.execute(SQL_LATEST).fetchone()
             return row[0] or 0, row[1] or 0
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            term.warn("watch cursor", exc)
             return 0, 0
         finally:
             con.close()
 
-    def _show(self, row):
-        _, mid, _session, created, _, raw = row
+    def _paused(self) -> bool:
+        """Check whether a cooldown is still holding new work."""
+        return bool(self.until and time.monotonic() < self.until)
+
+    def _show(self, row) -> None:
+        """Turn one database row into request, wall, and done events."""
+        _, mid, session, created, _, raw = row
 
         if self.seen.get(mid, False):
             return
 
-        try:
-            data = json.loads(raw)
-        except (TypeError, ValueError):
-            data = {}
-
-        if not isinstance(data, dict):
-            data = {}
-
-        model = data.get("model") or {}
-        if not isinstance(model, dict):
-            model = {}
-        times = data.get("time") or {}
-        if not isinstance(times, dict):
-            times = {}
-
+        data = _message(raw)
+        times = _object(data.get("time"))
         start = times.get("created") or created
-        done = times.get("completed")
-        name = model.get("id") or ""
-        provider = model.get("providerID") or ""
-        finish = data.get("finish") or ""
-        paused = bool(self.until and time.monotonic() < self.until)
+        lane = self._row_lane(mid, start, _object(data.get("model")))
+        found, message = find_limit(data)
 
+        if found is not None and lane == self.lane:
+            self._limit(lane, (mid, wait_of(data)), session, message)
+
+        self._complete(lane, start, data, session)
+        self.seen[mid] = True
+
+    def _row_lane(self, mid: str, start: int, model: dict) -> str:
+        """Assign a message to the lane active when it started."""
         if mid not in self.lanes:
             self.lanes[mid] = self._lane_at(start)
-            if not paused:
+
+            if not self._paused():
                 self.emit(
                     "request",
                     lane=self.lanes[mid],
                     clock=clock(start),
-                    model=name,
-                    provider=provider,
+                    model=model.get("id") or "",
+                    provider=model.get("providerID") or "",
                 )
 
-        lane = self.lanes[mid]
-        retry = data.get("retry") or {}
-        if not isinstance(retry, dict):
-            retry = {}
-        retry_error = retry.get("error") or {}
-        waiting = (
-            isinstance(retry_error, dict)
-            and retry_error.get("type") == LIMIT
-        )
-        wait = wait_of(data)
+        return self.lanes[mid]
 
-        if waiting and lane == self.lane:
-            self._limit(mid, lane, wait, _session, str(retry_error.get("message") or ""))
+    def _complete(
+        self,
+        lane: str,
+        start: int,
+        data: dict,
+        session: str,
+    ) -> None:
+        """Emit and book a finished message unless it is paused or failed."""
+        done = _object(data.get("time")).get("completed")
 
-        error = data.get("error") or {}
-        limit = isinstance(error, dict) and error.get("type") == LIMIT
-
-        if limit and lane == self.lane:
-            self._limit(mid, lane, wait, _session, str(error.get("message") or ""))
-
-        if not done or self.seen.get(mid):
+        if not done or self._paused():
             return
 
-        if not paused:
-            self.emit(
-                "done",
-                lane=lane,
-                clock=clock(done),
-                ms=max(0, int(done - start)),
-                model=name,
-            )
-            self._done(lane, finish, _session, size_of(data))
+        self.emit(
+            "done",
+            lane=lane,
+            clock=clock(done),
+            ms=max(0, int(done - start)),
+            model=_object(data.get("model")).get("id") or "",
+        )
+        self._done(
+            lane,
+            data.get("finish") or "",
+            session,
+            size_of(data),
+        )
 
-        self.seen[mid] = True
-
-    def _done(self, lane, finish, session="", size=0):
+    def _done(
+        self, lane: str, finish: str, session: str = "", size: int = 0
+    ) -> None:
+        """Count a successful request and retire a lane at its day cap."""
         if finish == "error":
             return
 
@@ -294,21 +508,33 @@ class Watcher:
             self.count(lane)
 
         self._clear(lane)
+        self._cap(lane)
 
-        if self.served[lane] >= DAY:
-            if self.spend:
-                self.spend(lane)
+    def _cap(self, lane: str) -> None:
+        """Retire at the day cap, or mark a soft move at the soft cap."""
+        served = self.served.get(lane, 0)
+
+        if served >= DAY:
+            self._spend_lane(lane)
             self.soft = (lane, time.monotonic())
             return
 
-        if (self.served[lane] >= SOFT and self.soft is None
-                and self.pending is None and not self.until):
+        if (
+            served >= SOFT
+            and self.soft is None
+            and self.pending is None
+            and not self.until
+        ):
             self.soft = (lane, time.monotonic())
 
-    def _limit(self, mid, lane, wait=0.0, session="", message=""):
+    def _limit(
+        self, lane: str, hint: tuple, session: str, message: str
+    ) -> None:
+        """Count distinct failures and offer a rescue at the strike limit."""
         if lane != self.lane:
             return
 
+        mid, wait = hint
         seen = self.refused.setdefault(lane, set())
 
         if mid in seen:
@@ -319,47 +545,50 @@ class Watcher:
         if len(seen) < STRIKE:
             return
 
-        root = self._root(session) or session
-        self._wall(lane, root, mid, wait, message)
+        self._wall(lane, self._root(session) or session, (mid, wait, message))
 
-    def _wall(self, lane, session, mid="", wait=0.0, message=""):
-        if not self.recover or not session:
-            self._hold(lane, wait)
-            return
-
-        if self.until and time.monotonic() < self.until:
-            return
+    def _wall(self, lane: str, session: str, hint: tuple) -> None:
+        """Break any cooldown and handle one real free-limit wall."""
+        mid, wait, message = hint
 
         if mid and mid in self.walled:
             return
-
-        now = time.monotonic()
-        last = self.walls.get(session, 0)
-
-        if now - last < GATE:
+        if session and session in self.walls:
             return
-
         if mid:
             self.walled.add(mid)
 
-        if self.spend:
-            try:
-                self.spend(lane)
-            except Exception:
-                pass
+        # A fresh message id gets a fresh address, even during a cooldown.
+        self.until = 0.0
+        self.gates = 0
 
+        if not self.signals.recover or not session:
+            self._hold(lane, wait)
+            return
+
+        self._spend_lane(lane)
         fresh = self._fresh(lane)
 
         if not fresh:
             self._hold(lane, wait or reset())
             return
 
-        self.walls[session] = now
+        self.walls[session] = time.monotonic()
         self._offer(session, mid, message)
-
         self.emit("wall", lane=fresh, note=message)
 
-    def _root(self, session):
+    def _spend_lane(self, lane: str) -> None:
+        """Retire a walled lane, reporting a state write failure."""
+        if not self.spend:
+            return
+
+        try:
+            self.spend(lane)
+        except OSError as exc:
+            term.warn("lane spend", exc)
+
+    def _root(self, session: str) -> str:
+        """Walk parent links to the root session, with a depth cap."""
         if not session:
             return ""
 
@@ -372,10 +601,7 @@ class Watcher:
             current = session
 
             for _ in range(settings.WATCH_DEPTH):
-                row = con.execute(
-                    "select parent_id from session_v2 where id = ?",
-                    (current,),
-                ).fetchone()
+                row = con.execute(SQL_PARENT, (current,)).fetchone()
                 parent = row[0] if row else None
 
                 if not parent or parent == current:
@@ -384,12 +610,14 @@ class Watcher:
                 current = str(parent)
 
             return current
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            term.warn("watch session tree", exc)
             return session
         finally:
             con.close()
 
-    def _last_size(self, session):
+    def _last_size(self, session: str) -> int:
+        """Prompt size from the newest messages when no live count exists."""
         con = self._open()
 
         if con is None:
@@ -397,47 +625,44 @@ class Watcher:
 
         try:
             rows = con.execute(
-                "select data from session_message "
-                "where session_id = ? and type = 'assistant' "
-                "order by rowid desc limit ?",
+                SQL_RECENT,
                 (session, settings.WATCH_RECENT),
             ).fetchall()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            term.warn("watch size", exc)
             return 0
         finally:
             con.close()
 
         for (raw,) in rows:
-            try:
-                data = json.loads(raw)
-            except (TypeError, ValueError):
+            data = _json_object(raw)
+
+            if not data:
                 continue
 
-            if isinstance(data, dict):
-                size = size_of(data)
-                if size:
-                    return size
+            size = size_of(data)
+
+            if size:
+                return size
 
         return 0
 
-    def _size(self, session):
+    def _size(self, session: str) -> int:
+        """Best known prompt size for a session."""
         if not session:
             return 0
 
-        size = self.tokens.get(session, 0)
+        return self.tokens.get(session, 0) or self._last_size(session)
 
-        if size:
-            return size
-
-        return self._last_size(session)
-
-    def _fresh(self, lane):
+    def _fresh(self, lane: str) -> str:
+        """Move to the next free lane and return it, or "" when stuck."""
         if not self.rotate:
             return ""
 
         try:
             next_lane = self.rotate(lane)
-        except Exception:
+        except (OSError, RuntimeError) as exc:
+            term.warn("lane rotate", exc)
             return ""
 
         if not next_lane or next_lane == lane:
@@ -447,8 +672,9 @@ class Watcher:
         self.history.append((int(time.time() * settings.MS_SECOND), next_lane))
         return next_lane
 
-    def _offer(self, session, mid="", message=""):
-        if not self.recover or not session:
+    def _offer(self, session: str, mid: str = "", message: str = "") -> None:
+        """Write the rescue request the TUI plugin picks up."""
+        if not self.signals.recover or not session:
             return
 
         item = {
@@ -457,42 +683,45 @@ class Watcher:
             "size": self._size(session),
             "error": message,
         }
-        tmp = self.recover + settings.TMP_SUFFIX
 
         try:
-            with open(tmp, "w", encoding="utf-8") as file:
-                json.dump(item, file)
-            os.replace(tmp, self.recover)
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            store.write_text(self.signals.recover, json.dumps(item))
+        except OSError as exc:
+            term.warn("rescue request", exc)
 
-    def _reset_signal(self):
-        if not self.reset_file:
-            return
+    def _take(self, path: str) -> str | None:
+        """Move a signal aside, read it, and delete it; None when absent."""
+        if not path:
+            return None
 
-        handled = self.reset_file + settings.HANDLED_SUFFIX
+        handled = path + settings.HANDLED_SUFFIX
 
         try:
-            os.replace(self.reset_file, handled)
+            os.replace(path, handled)
         except OSError:
-            return
+            return None
 
         try:
-            os.unlink(handled)
-        except OSError:
-            pass
+            return Path(handled).read_text(encoding="ascii")
+        except (OSError, UnicodeDecodeError) as exc:
+            term.warn("signal read", exc)
+            return None
+        finally:
+            with suppress(OSError):
+                os.unlink(handled)
 
-        self._reset()
+    def _reset_signal(self) -> None:
+        """Clear counters when the plugin drops a reset request."""
+        if self._take(self.signals.reset) is not None:
+            self._reset()
 
-    def _reset(self):
+    def _reset(self) -> None:
+        """Forget every count, window, and wall, then reset the profile."""
         if self.reset_route:
             try:
                 self.reset_route()
-            except Exception:
-                pass
+            except (OSError, RuntimeError) as exc:
+                term.warn("session reset", exc)
 
         self.soft = None
         self.pending = None
@@ -504,21 +733,14 @@ class Watcher:
         self.walled.clear()
         self.refused.clear()
 
-    def _hold(self, lane, wait=0.0):
+    def _hold(self, lane: str, wait: float = 0.0) -> None:
+        """Pause before the next attempt, capped at one day."""
         now = time.monotonic()
 
         if self.until and now < self.until:
             return
 
-        if wait > LONG:
-            seconds = wait
-        elif wait > 0:
-            seconds = max(wait, GATE)
-        elif self.gates >= settings.WATCH_GATES:
-            seconds = reset()
-        else:
-            seconds = GATE
-
+        seconds = _cooldown(wait, self.gates)
         seconds = min(max(seconds, settings.WATCH_FLOOR), CEIL)
         self.gates += 1
         self.until = now + seconds
@@ -526,81 +748,61 @@ class Watcher:
         self.soft = None
         self.emit("cool", lane=lane, note=span(seconds))
 
-    def _signal(self):
-        if not self.switch_file:
+    def _signal(self) -> None:
+        """Act on a switch request left by the OpenCode plugin."""
+        text = self._take(self.signals.switch)
+
+        if not text or not text.strip():
             return
 
-        handled = self.switch_file + settings.HANDLED_SUFFIX
+        data = _json_object(text)
+        session = str(data.get("sessionID") or "")
+        hint = (
+            str(data.get("messageID") or ""),
+            _seconds(data.get("retryAfterMs")),
+            str(data.get("message") or ""),
+        )
+        self._wall(self.lane, self._root(session) or session, hint)
 
-        try:
-            os.replace(self.switch_file, handled)
-        except OSError:
-            return
-
-        try:
-            with open(handled, encoding="ascii") as file:
-                text = file.read()
-        except OSError:
-            try:
-                os.unlink(handled)
-            except OSError:
-                pass
-            return
-
-        try:
-            os.unlink(handled)
-        except OSError:
-            pass
-
-        if not text.strip():
-            return
-
-        wait = 0.0
-        session = ""
-        mid = ""
-        message = ""
-        try:
-            data = json.loads(text)
-        except (TypeError, ValueError):
-            data = {}
-
-        if isinstance(data, dict):
-            try:
-                wait = float(data.get("retryAfterMs") or 0) / settings.MS_SECOND
-            except (TypeError, ValueError):
-                wait = 0.0
-            session = str(data.get("sessionID") or "")
-            mid = str(data.get("messageID") or "")
-            message = str(data.get("message") or "")
-
-        if self.until and time.monotonic() < self.until:
-            return
-        if self.pending or self.soft:
-            return
-
-        root = self._root(session) or session
-        self._wall(self.lane, root, mid, wait, message)
-
-    def _due(self):
+    def _due(self) -> None:
+        """Run whichever timer expired: cooldown, soft move, or day cap."""
         now = time.monotonic()
 
         if self.until:
-            if now < self.until:
-                return
-            self.until = 0.0
-            self.gates = 0
+            self._cooldown_due(now)
+            return
+        if self.soft:
+            self._soft_due(now)
             return
 
-        if self.soft:
-            lane, due = self.soft
+        self._pending_due(now)
 
-            if now < due:
-                return
+    def _cooldown_due(self, now: float) -> None:
+        """Clear the cooldown once its deadline passes."""
+        if now < self.until:
+            return
 
-            self.soft = None
+        self.until = 0.0
+        self.gates = 0
 
-            if lane == self.lane and self.rotate:
-                self._move(lane, wait=False)
+    def _soft_due(self, now: float) -> None:
+        """Move off a lane that reached the soft cap."""
+        if not self.soft:
+            return
+
+        lane, due = self.soft
+
+        if now < due:
+            return
+
+        self.soft = None
+
+        if lane == self.lane and self.rotate:
+            self._move(lane, wait=False)
+
+    def _pending_due(self, now: float) -> None:
+        """Spend and move a lane whose pending deadline passed."""
+        if not self.pending:
             return
 
         if not self.pending:
@@ -616,13 +818,12 @@ class Watcher:
         if lane != self.lane or not self.rotate:
             return
 
-        if self.spend:
-            self.spend(lane)
-
+        self._spend_lane(lane)
         self._move(lane)
 
-    def _move(self, old, wait=True):
-        next_lane = self.rotate(old)
+    def _move(self, old: str, wait: bool = True) -> None:
+        """Rotate the proxy and remember the new lane."""
+        next_lane = self.rotate(old) if self.rotate else None
 
         if not next_lane or next_lane == old:
             if wait and old == self.lane:
@@ -632,7 +833,8 @@ class Watcher:
         self.lane = next_lane
         self.history.append((int(time.time() * settings.MS_SECOND), next_lane))
 
-    def _clear(self, lane):
+    def _clear(self, lane: str) -> None:
+        """Forget per-lane windows after a successful request."""
         if self.pending and self.pending[0] == lane:
             self.pending = None
         if self.soft and self.soft[0] == lane:

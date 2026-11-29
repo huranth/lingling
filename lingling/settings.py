@@ -1,30 +1,46 @@
+"""Every path, name, timing, and limit, overridable with LINGLING_*."""
+
 import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
+from . import term
+
 
 def _text(name, default):
+    """Read a string override, falling back when it is empty."""
     value = os.environ.get(name)
     return value if value else default
 
 
 def _num(name, default, cast=float):
+    """Read a numeric override, warning when it is not a number."""
+    raw = os.environ.get(name)
+
+    if not raw:
+        return default
+
     try:
-        return cast(os.environ.get(name, default))
+        return cast(raw)
     except (TypeError, ValueError):
+        term.warn(name, "not a number; using " + str(default))
         return default
 
 
 def _tool(name, default):
+    """Resolve a helper executable, preferring PATH."""
     return _text(name, shutil.which(default) or default)
 
 
 def _tuple(name, default):
+    """Read a comma-separated override as a tuple of non-empty items."""
     raw = os.environ.get(name)
+
     if not raw:
         return default
+
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
@@ -73,8 +89,12 @@ SETUP_EOF = _text("LINGLING_SETUP_EOF", "EOF")
 RESET_TEXT = _text("LINGLING_RESET_LABEL", "00:00 UTC")
 CACHE_NAME = _text("LINGLING_CACHE", "update-check.json")
 UPDATE_LOG = _text("LINGLING_UPDATE_LOG", "update.log")
-OPENCODE_DB = _tuple("LINGLING_OPENCODE_DB", ("data", "opencode", "opencode.db"))
-OPENCODE_CONFIG_HOME = _tuple("LINGLING_OPENCODE_CONFIG", ("config", "opencode"))
+OPENCODE_DB = _tuple(
+    "LINGLING_OPENCODE_DB", ("data", "opencode", "opencode.db")
+)
+OPENCODE_CONFIG_HOME = _tuple(
+    "LINGLING_OPENCODE_CONFIG", ("config", "opencode")
+)
 PLUGIN_DIR = _tuple("LINGLING_PLUGIN_DIR", ("plugins", "lingling"))
 TOAST_MS = _num("LINGLING_TOAST", 8000, int)
 OPENCODE_CONFIG_CONTENT = _text("LINGLING_OPENCODE_CONFIG_CONTENT", "{}")
@@ -104,10 +124,14 @@ WIREGUARD_URL = _text(
     "LINGLING_WIREGUARD_URL",
     "https://download.wireguard.com/windows-client/wireguard-installer.exe",
 )
-WIREGUARD_DOCS = _text("LINGLING_WIREGUARD_DOCS", "https://www.wireguard.com/install/")
+WIREGUARD_DOCS = _text(
+    "LINGLING_WIREGUARD_DOCS", "https://www.wireguard.com/install/"
+)
 WIREGUARD_ID = _text("LINGLING_WIREGUARD_ID", "WireGuard.WireGuard")
 WIREGUARD_PATH = _text("LINGLING_WIREGUARD", "")
-WIREGUARD_NAMES = _tuple("LINGLING_WIREGUARD_NAMES", ("wireguard.exe", "wireguard"))
+WIREGUARD_NAMES = _tuple(
+    "LINGLING_WIREGUARD_NAMES", ("wireguard.exe", "wireguard")
+)
 WIREGUARD_DIR = _text("LINGLING_WIREGUARD_DIR", "WireGuard")
 WIREGUARD_EXE = _text("LINGLING_WIREGUARD_EXE", "wireguard.exe")
 MANIFEST_URL = _text(
@@ -118,12 +142,14 @@ UPDATE_SCHEMA = _num("LINGLING_UPDATE_SCHEMA", 1, int)
 REGISTRY_NAME = _text("LINGLING_REGISTRY_NAME", "PyPI")
 REGISTRY_SOURCE = _text("LINGLING_REGISTRY_SOURCE", "pypi")
 PIP = _text("LINGLING_PIP", "pip")
+PYTHON = _text("LINGLING_PYTHON", "python")
 PIPX_LABEL = _text("LINGLING_PIPX_LABEL", "pipx")
 UV_LABEL = _text("LINGLING_UV_LABEL", "uv")
 MAX_LANES = _num("LINGLING_MAX_LANES", 65_536, int)
 HOST_OFFSET = _num("LINGLING_HOST_OFFSET", 2, int)
 ROUTE_BITS = _num("LINGLING_ROUTE_BITS", 56, int)
 LANE_BITS = _num("LINGLING_LANE_BITS", 64, int)
+LANE_SIZE = 1 << LANE_BITS
 PROXY_MAX_HEAD = _num("LINGLING_PROXY_MAX_HEAD", 64 * 1024, int)
 PROXY_BACKLOG = _num("LINGLING_PROXY_BACKLOG", 32, int)
 PROXY_CHUNK = _num("LINGLING_PROXY_CHUNK", 64 * 1024, int)
@@ -153,6 +179,7 @@ RESCUE_POLL = _num("LINGLING_RESCUE_POLL", 0.5)
 RESCUE_CHECK = _num("LINGLING_RESCUE_CHECK", 5.0)
 RESCUE_SEEN = _num("LINGLING_RESCUE_SEEN", 64, int)
 RESCUE_TRIES = _num("LINGLING_RESCUE_TRIES", 4, int)
+RETRY_DELAY_MS = _num("LINGLING_RETRY_DELAY_MS", 3000, int)
 WATCH_TIMEOUT = _num("LINGLING_WATCH_TIMEOUT", 1.0)
 WATCH_JOIN = _num("LINGLING_WATCH_JOIN", 2.0)
 LOCK_TIMEOUT = _num("LINGLING_LOCK_TIMEOUT", 5.0)
@@ -186,19 +213,28 @@ SESSION_POLL = _num("LINGLING_SESSION_POLL", 0.3)
 CLOCK_FORMAT = _text("LINGLING_CLOCK_FORMAT", "%H:%M:%S")
 LOG_FORMAT = _text("LINGLING_LOG_FORMAT", "%Y-%m-%d %H:%M:%S")
 SETUP_SCRIPT = _text("LINGLING_SETUP_SCRIPT", "wireguard-setup.ps1")
-INSTALL_RESULT = _text("LINGLING_INSTALL_RESULT", "wireguard-install-result.txt")
+INSTALL_RESULT = _text(
+    "LINGLING_INSTALL_RESULT", "wireguard-install-result.txt"
+)
 WIREGUARD_RESULT = _text("LINGLING_WIREGUARD_RESULT", "wireguard-result.txt")
-WIREGUARD_INSTALLER = _text("LINGLING_WIREGUARD_INSTALLER", "wireguard-installer.exe")
-PROCESS_QUERY = _num("LINGLING_PROCESS_QUERY", 0x00100000, int)
+WIREGUARD_INSTALLER = _text(
+    "LINGLING_WIREGUARD_INSTALLER", "wireguard-installer.exe"
+)
+WIREGUARD_MAX = _num("LINGLING_WIREGUARD_MAX", 64 * 1024 * 1024, int)
+PROCESS_WAIT = _num("LINGLING_PROCESS_WAIT", 0x00100000, int)
+SERVICE_TIMEOUT = _num("LINGLING_SERVICE_TIMEOUT", 10.0)
+SETUP_MAX_CONFIG = _num("LINGLING_SETUP_MAX_CONFIG", 64 * 1024, int)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
 DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 BREAKAWAY = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+# Windows exposes this variable with mixed case.
+PROGRAM_FILES_KEY = "ProgramFiles"
 PROGRAM_FILES = Path(
     _text(
         "LINGLING_PROGRAM_FILES",
-        os.environ.get("ProgramFiles") or r"C:\Program Files",
+        os.environ.get(PROGRAM_FILES_KEY) or r"C:\Program Files",
     )
 )
 POWERSHELL = _tool("LINGLING_POWERSHELL", "powershell.exe")

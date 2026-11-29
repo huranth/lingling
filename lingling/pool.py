@@ -1,21 +1,30 @@
+"""Split a routed prefix into one address per lane."""
+
 import ipaddress
 
 from . import settings
 
 
+def lane_count(net) -> int:
+    """How many /64 lanes fit in a network; callers check the prefix."""
+    return 1 << (settings.LANE_BITS - net.prefixlen)
+
+
 class Pool:
-    def __init__(self, prefix):
+    """Every /64 lane inside one routed prefix, in order."""
+
+    def __init__(self, prefix: str) -> None:
+        """Validate the prefix and precompute its lane addresses."""
         net = ipaddress.ip_network(prefix, strict=False)
 
         if net.version != 6:
-            raise ValueError("need ipv6")
+            raise ValueError("prefix must be IPv6")
         if net.prefixlen > settings.LANE_BITS:
-            raise ValueError("prefix too small")
+            raise ValueError(f"prefix must be /{settings.LANE_BITS} or larger")
+        if lane_count(net) > settings.MAX_LANES:
+            raise ValueError("prefix is too large")
 
-        count = net.num_addresses // (1 << settings.LANE_BITS)
-        if count > settings.MAX_LANES:
-            raise ValueError("prefix too large")
-
-        self.lanes = []
-        for subnet in net.subnets(new_prefix=settings.LANE_BITS):
-            self.lanes.append(str(subnet.network_address + settings.HOST_OFFSET))
+        self.lanes = [
+            str(subnet.network_address + settings.HOST_OFFSET)
+            for subnet in net.subnets(new_prefix=settings.LANE_BITS)
+        ]

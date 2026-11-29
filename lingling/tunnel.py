@@ -1,61 +1,163 @@
-import ctypes
-import json
+"""Install and run the WireGuard tunnel service that carries the lanes."""
+
 import os
 import shutil
 import subprocess
 import sys
 import time
-import urllib.request
+from contextlib import suppress
 from pathlib import Path
 
-from . import settings
+from . import net, settings, store, term, win32
 from .pool import Pool
 
 PREFIX = settings.SERVICE_PREFIX
 NO_WINDOW = settings.NO_WINDOW
+OK = settings.OK_TEXT
+READY = "ready"
+ERROR = "error"
+STOPPED = "stopped"
+RUNNING = "RUNNING"
+HALTED = "STOPPED"
+
+INSTALL_SCRIPT = r"""
+$ErrorActionPreference = 'Continue'
+$log = '%(log)s'
+$result = '%(result)s'
+$svc = $null
+try {
+    $sc = '%(sc)s'
+    "install %(service)s" | Set-Content -LiteralPath $log -Encoding ASCII
+    $old = & '%(wg)s' /uninstalltunnelservice '%(name)s' 2>&1 | Out-String
+    $oldCode = $LASTEXITCODE
+    "old exit $oldCode`n$old" | Add-Content -LiteralPath $log
+    $new = & '%(wg)s' /installtunnelservice '%(config)s' 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    "install exit $code`n$new" | Add-Content -LiteralPath $log
+
+    for ($i = 0; $i -lt %(lookup)s; $i++) {
+        $svc = Get-Service -Name '%(service)s' -ErrorAction SilentlyContinue
+        if ($svc) { break }
+        Start-Sleep -Milliseconds %(lookup_ms)s
+    }
+
+    if (-not $svc) {
+        Get-Service -Name '%(prefix)s*' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Name + ' ' + $_.Status } |
+            Add-Content -LiteralPath $log
+        "No tunnel service. install exit $code`n$new" |
+            Set-Content -LiteralPath $result -Encoding ASCII
+        exit 1
+    }
+
+    & $sc config '%(service)s' start= demand | Out-Null
+
+    if ($svc.Status -ne 'Running') {
+        Start-Service -Name '%(service)s' -ErrorAction Stop
+    }
+
+    '%(ok)s' | Set-Content -LiteralPath $result -Encoding ASCII
+} catch {
+    $_.Exception.Message | Set-Content -LiteralPath $result -Encoding ASCII
+    exit 1
+} finally {
+    if ($svc) {
+        & $sc stop '%(service)s' | Out-Null
+    }
+}
+"""
+
+UNINSTALL_SCRIPT = r"""
+$ErrorActionPreference = 'Continue'
+$result = '%(result)s'
+try {
+    $out = & '%(wg)s' /uninstalltunnelservice '%(name)s' 2>&1 |
+        Out-String
+    if ($LASTEXITCODE -ne 0 -and $out -notmatch 'does not exist') {
+        $out | Set-Content -LiteralPath $result -Encoding ASCII
+        exit 1
+    }
+    '%(ok)s' | Set-Content -LiteralPath $result -Encoding ASCII
+} catch {
+    $_.Exception.Message | Set-Content -LiteralPath $result -Encoding ASCII
+    exit 1
+}
+"""
+
+INSTALLER_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+try {
+    Start-Process -FilePath '%(installer)s' -ArgumentList '/S' -Wait
+    '%(ok)s' | Set-Content -LiteralPath '%(result)s' -Encoding ASCII
+} catch {
+    $_.Exception.Message |
+        Set-Content -LiteralPath '%(result)s' -Encoding ASCII
+    exit 1
+}
+"""
 
 
-def _quote(text):
+def _quote(text) -> str:
+    """Escape a value for a single-quoted PowerShell literal."""
     return str(text).replace("'", "''")
 
 
-def _wireguard():
+def _run(argv: list[str], timeout: float):
+    """Run a local command with a bounded wait and captured text."""
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=NO_WINDOW,
+    )
+
+
+def _sc(*args: str):
+    """Run sc with the shared service timeout."""
+    return _run([settings.SC, *args], settings.SERVICE_TIMEOUT)
+
+
+def _wireguard() -> str:
+    """Find the WireGuard executable, or return an empty string."""
     if settings.WIREGUARD_PATH:
         return settings.WIREGUARD_PATH
 
     for name in settings.WIREGUARD_NAMES:
         found = shutil.which(name)
+
         if found:
             return found
 
-    standard = settings.PROGRAM_FILES / settings.WIREGUARD_DIR / settings.WIREGUARD_EXE
+    standard = (
+        settings.PROGRAM_FILES
+        / settings.WIREGUARD_DIR
+        / settings.WIREGUARD_EXE
+    )
+
     if standard.is_file():
         return str(standard)
 
     return ""
 
 
-def _wait_wireguard(seconds=settings.WIREGUARD_WAIT):
+def _wait_wireguard(seconds: float) -> str:
+    """Poll for the executable while an installer settles."""
     deadline = time.time() + seconds
 
     while time.time() < deadline:
         found = _wireguard()
+
         if found:
             return found
+
         time.sleep(settings.TUNNEL_POLL)
 
     return ""
 
 
-def _run_elevated(script, folder, result):
-    path = Path(folder) / settings.SETUP_SCRIPT
-    path.write_text(script, encoding="utf-8")
-    result = Path(result)
-    try:
-        result.unlink()
-    except OSError:
-        pass
-
+def _elevate(path: Path) -> str:
+    """Run a script through an elevated PowerShell and return its output."""
     line = (
         f"$p = Start-Process -FilePath '{_quote(settings.POWERSHELL)}' "
         f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"
@@ -66,10 +168,13 @@ def _run_elevated(script, folder, result):
         capture_output=True,
         text=True,
         timeout=settings.ELEVATE_TIMEOUT,
-        creationflags=NO_WINDOW if os.name == "nt" else 0,
+        creationflags=NO_WINDOW,
     )
-    text = (proc.stdout + "\n" + proc.stderr).strip()
+    return (proc.stdout + "\n" + proc.stderr).strip()
 
+
+def _read_result(result: Path, text: str) -> None:
+    """Read the script's verdict and raise the clearest useful message."""
     if "cancel" in text.lower():
         raise RuntimeError("admin approval was canceled")
 
@@ -78,211 +183,212 @@ def _run_elevated(script, folder, result):
     except OSError:
         answer = ""
 
-    finally:
-        for item in (path, result):
-            try:
-                item.unlink()
-            except OSError:
-                pass
-
-    if answer != settings.OK_TEXT:
+    if answer != OK:
         raise RuntimeError(answer or text or "WireGuard setup failed")
 
 
-def ensure_wireguard(folder):
-    found = _wireguard()
-    if found:
-        return found
+def _run_elevated(script: str, folder, result) -> None:
+    """Run a PowerShell script as admin and clean up both temp files."""
+    path = Path(folder) / settings.SETUP_SCRIPT
+    path.write_text(script, encoding="utf-8")
+    result = Path(result)
 
-    if os.name != "nt":
-        raise RuntimeError("WireGuard setup is Windows-only")
+    with suppress(OSError):
+        result.unlink()
 
-    print("WireGuard is not installed. Installing it now...")
-    winget = settings.WINGET
-
-    if winget:
-        try:
-            subprocess.run(
-                [
-                    winget,
-                    "install",
-                    "--id",
-                    settings.WIREGUARD_ID,
-                    "--exact",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                    "--disable-interactivity",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=settings.WINGET_TIMEOUT,
-                creationflags=NO_WINDOW,
-            )
-        except Exception:
-            pass
-
-        found = _wait_wireguard(settings.WINGET_WAIT)
-        if found:
-            return found
-
-    installer = Path(folder) / settings.WIREGUARD_INSTALLER
     try:
-        urllib.request.urlretrieve(settings.WIREGUARD_URL, installer)
-    except Exception as exc:
+        _read_result(result, _elevate(path))
+    finally:
+        for item in (path, result):
+            with suppress(OSError):
+                item.unlink()
+
+
+def _installer_script(installer: Path, result: Path) -> str:
+    """PowerShell that silently installs the downloaded package."""
+    return INSTALLER_SCRIPT % {
+        "installer": _quote(installer),
+        "result": _quote(result),
+        "ok": _quote(OK),
+    }
+
+
+def _via_winget() -> str:
+    """Try winget, returning the executable when it appears."""
+    if not settings.WINGET:
+        return ""
+
+    try:
+        _run(
+            [
+                settings.WINGET,
+                "install",
+                "--id",
+                settings.WIREGUARD_ID,
+                "--exact",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ],
+            settings.WINGET_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        term.warn("winget", exc)
+        return ""
+
+    return _wait_wireguard(settings.WINGET_WAIT)
+
+
+def _download(url: str, target: Path) -> None:
+    """Download an installer with a timeout and a hard size cap."""
+    limit = settings.WIREGUARD_MAX
+    payload = net.get(url, settings.WIREGUARD_WAIT, limit=limit)
+
+    if len(payload) > limit:
+        raise ValueError(
+            "WireGuard installer is larger than " + str(limit) + " bytes"
+        )
+
+    target.write_bytes(payload)
+
+
+def _via_installer(folder) -> str:
+    """Download and silently install WireGuard, returning its executable."""
+    installer = Path(folder) / settings.WIREGUARD_INSTALLER
+    result = Path(folder) / settings.INSTALL_RESULT
+
+    try:
+        _download(settings.WIREGUARD_URL, installer)
+    except (OSError, ValueError) as exc:
         raise RuntimeError(
             "WireGuard is missing and could not be downloaded. "
-            "Install it from " + settings.WIREGUARD_DOCS
-            + " then run " + settings.APP + " again."
+            "Install it from "
+            + settings.WIREGUARD_DOCS
+            + " then run "
+            + settings.APP
+            + " again."
         ) from exc
 
-    result = Path(folder) / settings.INSTALL_RESULT
-    script = f"""
-$ErrorActionPreference = 'Stop'
-try {{
-    Start-Process -FilePath '{_quote(installer)}' -ArgumentList '/S' -Wait
-    '{_quote(settings.OK_TEXT)}' | Set-Content -LiteralPath '{_quote(result)}' -Encoding ASCII
-}} catch {{
-    $_.Exception.Message | Set-Content -LiteralPath '{_quote(result)}' -Encoding ASCII
-    exit 1
-}}
-"""
     try:
-        _run_elevated(script, folder, result)
+        _run_elevated(_installer_script(installer, result), folder, result)
     finally:
-        try:
+        with suppress(OSError):
             installer.unlink()
-        except OSError:
-            pass
 
     found = _wait_wireguard(settings.WIREGUARD_WAIT)
+
     if found:
         return found
 
     raise RuntimeError(
-        "WireGuard was installed but " + settings.WIREGUARD_EXE + " was not found. "
+        "WireGuard was installed but "
+        + settings.WIREGUARD_EXE
+        + " was not found. "
         "Open WireGuard once, then run " + settings.APP + " again."
     )
 
 
-def install(folder, config):
+def ensure_wireguard(folder) -> str:
+    """Return the WireGuard executable, installing it when missing."""
+    found = _wireguard()
+
+    if found:
+        return found
+    if os.name != "nt":
+        raise RuntimeError("WireGuard setup is Windows-only")
+
+    print("WireGuard is not installed. Installing it now...")
+    found = _via_winget()
+
+    if found:
+        return found
+
+    return _via_installer(folder)
+
+
+def install(folder, config) -> str:
+    """Install the tunnel service from a config and start it once."""
     if os.name != "nt":
         raise RuntimeError("WireGuard setup is Windows-only")
 
     folder = Path(folder)
     wg = ensure_wireguard(folder)
-    name = settings.SERVICE_NAME
-    service = PREFIX + name
+    service = PREFIX + settings.SERVICE_NAME
     result = folder / settings.WIREGUARD_RESULT
-    log = folder / settings.INSTALL_LOG
-    script = f"""
-$ErrorActionPreference = 'Continue'
-$log = '{_quote(log)}'
-$result = '{_quote(result)}'
-$svc = $null
-try {{
-    $sc = '{_quote(settings.SC)}'
-    "install {_quote(service)}" | Set-Content -LiteralPath $log -Encoding ASCII
-    $old = & '{_quote(wg)}' /uninstalltunnelservice '{_quote(name)}' 2>&1 | Out-String
-    $oldCode = $LASTEXITCODE
-    "old exit $oldCode`n$old" | Add-Content -LiteralPath $log
-    $new = & '{_quote(wg)}' /installtunnelservice '{_quote(config)}' 2>&1 | Out-String
-    $code = $LASTEXITCODE
-    "install exit $code`n$new" | Add-Content -LiteralPath $log
-
-    for ($i = 0; $i -lt {settings.SERVICE_LOOKUP}; $i++) {{
-        $svc = Get-Service -Name '{_quote(service)}' -ErrorAction SilentlyContinue
-        if ($svc) {{ break }}
-        Start-Sleep -Milliseconds {settings.SERVICE_LOOKUP_MS}
-    }}
-
-    if (-not $svc) {{
-        Get-Service -Name '{_quote(PREFIX)}*' -ErrorAction SilentlyContinue |
-            ForEach-Object {{ $_.Name + ' ' + $_.Status }} |
-            Add-Content -LiteralPath $log
-        "WireGuard did not create the tunnel service. install exit $code`n$new" |
-            Set-Content -LiteralPath $result -Encoding ASCII
-        exit 1
-    }}
-
-    & $sc config '{_quote(service)}' start= demand | Out-Null
-
-    if ($svc.Status -ne 'Running') {{
-        Start-Service -Name '{_quote(service)}' -ErrorAction Stop
-    }}
-
-    'ok' | Set-Content -LiteralPath $result -Encoding ASCII
-}} catch {{
-    $_.Exception.Message | Set-Content -LiteralPath $result -Encoding ASCII
-    exit 1
-}} finally {{
-    if ($svc) {{
-        & $sc stop '{_quote(service)}' | Out-Null
-    }}
-}}
-"""
+    script = INSTALL_SCRIPT % {
+        "log": _quote(folder / settings.INSTALL_LOG),
+        "result": _quote(result),
+        "sc": _quote(settings.SC),
+        "service": _quote(service),
+        "name": _quote(settings.SERVICE_NAME),
+        "wg": _quote(wg),
+        "config": _quote(config),
+        "lookup": settings.SERVICE_LOOKUP,
+        "lookup_ms": settings.SERVICE_LOOKUP_MS,
+        "prefix": _quote(PREFIX),
+        "ok": _quote(OK),
+    }
     _run_elevated(script, folder, result)
     return service
 
 
-def uninstall(service, folder):
+def _service_name(service: str) -> str:
+    """Strip the WireGuard prefix from a full service name."""
+    return service[len(PREFIX) :] if service.startswith(PREFIX) else service
+
+
+def uninstall(service: str, folder) -> None:
+    """Remove the tunnel service; a missing service is already done."""
     if os.name != "nt":
         return
 
     wg = _wireguard()
+
     if not wg:
         return
 
-    name = service[len(PREFIX):] if service.startswith(PREFIX) else service
     result = Path(folder) / settings.WIREGUARD_RESULT
-    script = f"""
-$ErrorActionPreference = 'Continue'
-$result = '{_quote(result)}'
-try {{
-    $out = & '{_quote(wg)}' /uninstalltunnelservice '{_quote(name)}' 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and $out -notmatch 'does not exist') {{
-        $out | Set-Content -LiteralPath $result -Encoding ASCII
-        exit 1
-    }}
-    'ok' | Set-Content -LiteralPath $result -Encoding ASCII
-}} catch {{
-    $_.Exception.Message | Set-Content -LiteralPath $result -Encoding ASCII
-    exit 1
-}}
-"""
+    script = UNINSTALL_SCRIPT % {
+        "result": _quote(result),
+        "wg": _quote(wg),
+        "name": _quote(_service_name(service)),
+        "ok": _quote(OK),
+    }
+
     try:
         _run_elevated(script, folder, result)
-    except Exception:
-        pass
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        term.warn("tunnel removal", exc)
 
 
-def read_json(path):
+def write_status(path, state: str, note: str = "") -> None:
+    """Record the guard's state for the parent process."""
+    store.write_json(path, {"state": state, "note": note, "at": time.time()})
+
+
+def _status(path, state: str, note: str = "") -> None:
+    """Write guard status, reporting a failure instead of hiding it."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-    return data if isinstance(data, dict) else {}
+        write_status(path, state, note)
+    except OSError as exc:
+        term.warn("tunnel status", exc)
 
 
-def write_status(path, state, note=""):
-    item = {"state": state, "note": note, "at": time.time()}
-    path = Path(path)
-    tmp = path.with_suffix(settings.TMP_SUFFIX)
-    tmp.write_text(json.dumps(item), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def log_line(path, text):
+def log_line(path, text) -> None:
+    """Append one line to the tunnel log, reporting a write failure."""
     try:
         with open(path, "a", encoding="utf-8") as file:
             file.write(str(text) + "\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        term.warn("tunnel log", exc)
 
 
 class Tunnel:
-    def __init__(self, folder, service, prefix):
+    """One WireGuard tunnel service, started under an elevated guard."""
+
+    def __init__(self, folder, service: str, prefix: str) -> None:
+        """Remember where status, stop, and log files live."""
         self.folder = Path(folder)
         self.service = service
         self.prefix = prefix
@@ -290,10 +396,11 @@ class Tunnel:
         self.stop_file = str(self.folder / settings.TUNNEL_STOP)
         self.log = str(self.folder / settings.TUNNEL_LOG)
 
-    def start(self):
-        data = read_json(self.status)
+    def start(self) -> None:
+        """Start the guard and wait until the tunnel reports ready."""
+        data = store.read_json(self.status, {})
 
-        if data.get("state") == "ready":
+        if data.get("state") == READY:
             self.stop()
 
         self._clear()
@@ -301,46 +408,52 @@ class Tunnel:
         deadline = time.time() + settings.TUNNEL_READY
 
         while time.time() < deadline:
-            data = read_json(self.status)
+            data = store.read_json(self.status, {})
 
-            if data.get("state") == "ready":
+            if data.get("state") == READY:
                 return
-            if data.get("state") == "error":
+            if data.get("state") == ERROR:
                 raise RuntimeError(data.get("note") or "tunnel failed")
 
             time.sleep(settings.TUNNEL_POLL)
 
         raise RuntimeError("tunnel start timed out")
 
-    def stop(self):
-        data = read_json(self.status)
+    def stop(self) -> None:
+        """Ask the guard to stop and wait a bounded time for it."""
+        data = store.read_json(self.status, {})
 
-        if data.get("state") in ("stopped", "error"):
+        if data.get("state") in (STOPPED, ERROR):
             return
 
         try:
-            Path(self.stop_file).write_text(settings.STOP_TEXT, encoding="utf-8")
-        except OSError:
+            Path(self.stop_file).write_text(
+                settings.STOP_TEXT, encoding="utf-8"
+            )
+        except OSError as exc:
+            term.warn("tunnel stop", exc)
             return
 
         deadline = time.time() + settings.TUNNEL_STOP_WAIT
 
         while time.time() < deadline:
-            data = read_json(self.status)
+            data = store.read_json(self.status, {})
 
-            if data.get("state") in ("stopped", "error"):
+            if data.get("state") in (STOPPED, ERROR):
                 return
 
             time.sleep(settings.TUNNEL_POLL)
 
-    def _clear(self):
-        for path in (self.status, self.stop_file):
-            try:
-                Path(path).unlink()
-            except OSError:
-                pass
+        term.warn("tunnel stop", "timed out")
 
-    def _spawn(self):
+    def _clear(self) -> None:
+        """Remove the previous status and stop file."""
+        for path in (self.status, self.stop_file):
+            with suppress(OSError):
+                Path(path).unlink()
+
+    def _spawn(self) -> None:
+        """Start the elevated guard process through PowerShell."""
         args = [
             "-B",
             "-m",
@@ -353,7 +466,7 @@ class Tunnel:
             self.log,
             self.prefix,
         ]
-        line = " ".join(f'"{arg}"' if " " in arg else arg for arg in args)
+        line = subprocess.list2cmdline(args)
         root = Path(__file__).resolve().parents[1]
         command = (
             f"Start-Process -FilePath '{_quote(sys.executable)}' "
@@ -375,24 +488,24 @@ class Tunnel:
             raise RuntimeError(text or "tunnel needs admin")
 
 
-def service_state(service):
-    result = subprocess.run(
-        [settings.SC, "query", service],
-        capture_output=True,
-        text=True,
-        creationflags=NO_WINDOW if os.name == "nt" else 0,
-    )
-    text = result.stdout
+def service_state(service: str) -> str:
+    """Ask Windows for the service state, or "" when it cannot answer."""
+    try:
+        text = _sc("query", service).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        term.warn("service query", exc)
+        return ""
 
-    if "RUNNING" in text:
-        return "RUNNING"
-    if "STOPPED" in text:
-        return "STOPPED"
+    if RUNNING in text:
+        return RUNNING
+    if HALTED in text:
+        return HALTED
 
     return ""
 
 
-def wait_state(service, wanted, seconds):
+def wait_state(service: str, wanted: str, seconds: float) -> None:
+    """Wait for a service state, failing loudly on a timeout."""
     deadline = time.time() + seconds
 
     while time.time() < deadline:
@@ -404,65 +517,55 @@ def wait_state(service, wanted, seconds):
     raise RuntimeError("tunnel not " + wanted.lower())
 
 
-def set_demand(service):
-    result = subprocess.run(
-        [settings.SC, "config", service, "start=", "demand"],
-        capture_output=True,
-        text=True,
-        creationflags=NO_WINDOW,
-    )
+def set_demand(service: str) -> None:
+    """Make the service manual, so it never starts at boot."""
+    result = _sc("config", service, "start=", "demand")
 
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "service config failed")
 
 
-def start_service(service):
-    subprocess.run(
-        [settings.SC, "start", service],
-        capture_output=True,
-        text=True,
-        creationflags=NO_WINDOW,
-    )
-    wait_state(service, "RUNNING", settings.SERVICE_START)
+def start_service(service: str) -> None:
+    """Start the tunnel service and let its addresses settle."""
+    result = _sc("start", service)
+
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "service start failed")
+
+    wait_state(service, RUNNING, settings.SERVICE_START)
     time.sleep(settings.SERVICE_SETTLE)
 
 
-def stop_service(service):
-    subprocess.run(
-        [settings.SC, "stop", service],
-        capture_output=True,
-        text=True,
-        creationflags=NO_WINDOW,
-    )
-    wait_state(service, "STOPPED", settings.SERVICE_STOP)
+def stop_service(service: str) -> None:
+    """Stop the tunnel service and wait for Windows to agree."""
+    _sc("stop", service)
+    wait_state(service, HALTED, settings.SERVICE_STOP)
 
 
-def add_lanes(prefix, service, log):
-    name = service[len(PREFIX):] if service.startswith(PREFIX) else service
+def add_lanes(prefix: str, service: str, log) -> None:
+    """Bind every lane address to the tunnel interface."""
+    name = _service_name(service)
     lanes = Pool(prefix).lanes
     script = Path(log).with_name(settings.LANES_SCRIPT)
-    rows = []
-
-    for lane in lanes:
-        rows.append(
-            'interface ipv6 add address "' + name + '" '
-            + lane + "/" + str(settings.LANE_BITS)
-        )
-
-    script.write_text("\n".join(rows) + "\n", encoding="ascii")
+    rows = [
+        'interface ipv6 add address "'
+        + name
+        + '" '
+        + lane
+        + "/"
+        + str(settings.LANE_BITS)
+        for lane in lanes
+    ]
+    store.write_text(script, "\n".join(rows) + "\n")
 
     try:
-        result = subprocess.run(
+        result = _run(
             [settings.NETSH, "-f", str(script)],
-            capture_output=True,
-            text=True,
-            creationflags=NO_WINDOW,
+            settings.SERVICE_TIMEOUT,
         )
     finally:
-        try:
+        with suppress(OSError):
             script.unlink()
-        except OSError:
-            pass
 
     log_line(log, f"lanes {len(lanes)}; exit {result.returncode}")
 
@@ -471,56 +574,79 @@ def add_lanes(prefix, service, log):
         raise RuntimeError(text or "could not assign lane addresses")
 
 
-def wait_parent(pid, stop_file):
-    handle = ctypes.windll.kernel32.OpenProcess(settings.PROCESS_QUERY, False, pid)
+def wait_parent(pid: int, stop_file: str) -> None:
+    """Block until the parent exits or asks the guard to stop."""
+    handle = win32.open_process(pid)
 
     if not handle:
         return
 
     try:
-        while True:
-            if Path(stop_file).exists():
-                return
-            wait_ms = int(settings.TUNNEL_POLL * settings.MS_SECOND)
-            if ctypes.windll.kernel32.WaitForSingleObject(handle, wait_ms) == 0:
+        while not Path(stop_file).exists():
+            code = win32.wait(
+                handle,
+                int(settings.TUNNEL_POLL * settings.MS_SECOND),
+            )
+
+            if code == win32.WAIT_OBJECT:
                 return
     finally:
-        ctypes.windll.kernel32.CloseHandle(handle)
+        win32.close(handle)
 
 
-def guard():
-    parent = int(sys.argv[2])
-    service = sys.argv[3]
-    status = sys.argv[4]
-    stop_file = sys.argv[5]
-    log = sys.argv[6]
-    prefix = sys.argv[7]
+def _guard_args() -> tuple:
+    """Read the guard arguments, rejecting an incomplete command."""
+    if len(sys.argv) < 8:
+        raise SystemExit("usage: " + settings.APP + ".tunnel --guard ...")
+
+    try:
+        parent = int(sys.argv[2])
+    except ValueError:
+        raise SystemExit("parent pid is not a number") from None
+
+    return (
+        parent,
+        sys.argv[3],
+        sys.argv[4],
+        sys.argv[5],
+        sys.argv[6],
+        sys.argv[7],
+    )
+
+
+def guard() -> int:
+    """Run as admin: start the service, add lanes, and hold it open."""
+    parent, service, status, stop_file, log, prefix = _guard_args()
     ready = False
 
     try:
         set_demand(service)
         start_service(service)
         add_lanes(prefix, service, log)
-        write_status(status, "ready")
+        _status(status, READY)
         ready = True
         wait_parent(parent, stop_file)
     except Exception as exc:
-        write_status(status, "error", str(exc))
+        _status(status, ERROR, str(exc))
         log_line(log, str(exc))
     finally:
         try:
             stop_service(service)
         except Exception as exc:
             log_line(log, str(exc))
+
             if ready:
-                write_status(status, "error", str(exc))
+                _status(status, ERROR, str(exc))
                 ready = False
 
         if ready:
-            write_status(status, "stopped")
+            _status(status, STOPPED)
+
+    return 0
 
 
-def main():
+def main() -> int:
+    """Entry point for the elevated guard process."""
     if "--guard" in sys.argv:
         return guard()
 

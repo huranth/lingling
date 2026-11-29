@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lingling"
-version = "2.2.0"
+version = "2.2.0+local"
 description = "OpenCode over local Route64 WireGuard tunnels."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,3 +32,23 @@ packages = ["lingling"]
 
 [tool.setuptools.package-data]
 lingling = ["plug/*"]
+
+[tool.ruff]
+line-length = 79
+target-version = "py311"
+extend-exclude = [".venv", "node_modules"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "C90", "B", "SIM", "UP", "RUF", "D"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.mypy]
+python_version = "3.11"
+files = ["lingling", "tools", "tests"]
+check_untyped_defs = true
+warn_unused_ignores = true

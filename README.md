@@ -81,18 +81,10 @@ environment variable; defaults live in `lingling/settings.py`.
 lingling                 start a session
 lingling setup           set up or replace your Route64 profile
 lingling setup --reset   remove the old profile and run setup again
-lingling update          install the newest lingling
+lingling update          install the newest build
 lingling uninstall       remove the profile and tunnel
 ```
 
 ## License
 
 see [LICENSE](LICENSE).
-
-## apology
-
-yeah i know. this update took way longer than it should have. no excuses -- i
-just kept finding shit to fix and the whole thing dragged. sorry to all the ppl
-who kept checking back or thought the project was dead. it wasnt. 2.2.0 is out
-now and i'll try to be faster next time. if u waited, thanks for sticking
-around.

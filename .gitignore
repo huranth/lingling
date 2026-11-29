@@ -8,16 +8,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
-venv/
-.pytest_cache/
 
-# Build
+# Build and tool caches
 build/
 dist/
-
-# System
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-desktop.ini
+.mypy_cache/
+.ruff_cache/

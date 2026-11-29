@@ -1,65 +1,73 @@
+"""One running session per data folder."""
+
 import os
-import subprocess
+from contextlib import suppress
 from pathlib import Path
 
-from . import settings
+from . import settings, win32
 
 
-def _alive(pid):
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
+def _read_pid(path: Path) -> int:
+    """Read a lock owner, treating a missing or corrupt file as no owner."""
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _alive(pid: int) -> bool:
+    """Return True while pid is still running; the OS is the only source."""
+    if os.name == "nt":
+        return win32.alive(pid)
 
     try:
-        out = subprocess.check_output(
-            [settings.TASKLIST, "/FI", f"PID eq {pid}", "/NH"],
-            text=True,
-            timeout=settings.LOCK_TIMEOUT,
-            creationflags=settings.NO_WINDOW,
-        )
-        return str(pid) in out and "No tasks" not in out
-    except Exception:
-        return True
+        os.kill(pid, 0)
+    except OSError:
+        return False
+
+    return True
 
 
-def claim(folder):
+def claim(folder: str | Path) -> int:
+    """Take the session lock: 0 taken, a live pid held, -1 raced."""
     path = Path(folder) / settings.SESSION_LOCK
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    try:
-        pid = int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        pid = 0
+    pid = _read_pid(path)
 
     if pid and _alive(pid):
         return pid
 
-    try:
+    with suppress(OSError):
         path.unlink()
-    except OSError:
-        pass
 
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, settings.PRIVATE_MODE)
+        fd = os.open(
+            path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            settings.PRIVATE_MODE,
+        )
     except FileExistsError:
         return -1
 
     try:
         os.write(fd, str(os.getpid()).encode("ascii"))
+    except OSError:
+        with suppress(OSError):
+            path.unlink()
+        raise
     finally:
         os.close(fd)
 
     return 0
 
 
-def release(folder):
+def release(folder: str | Path) -> None:
+    """Remove the lock only when this process still owns it."""
     path = Path(folder) / settings.SESSION_LOCK
 
-    try:
-        if path.read_text(encoding="utf-8").strip() == str(os.getpid()):
-            path.unlink()
-    except OSError:
-        pass
+    if _read_pid(path) != os.getpid():
+        return
+
+    with suppress(OSError):
+        path.unlink()

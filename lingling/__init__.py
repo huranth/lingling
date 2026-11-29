@@ -1,3 +1,5 @@
+"""Lingling: OpenCode over local Route64 WireGuard tunnels."""
+
 import os
 import tempfile
 import tomllib
@@ -7,12 +9,14 @@ from pathlib import Path
 from . import settings
 
 
-def _source_version():
+def _source_version() -> str:
+    """Read the version from a checkout when no package is installed."""
     path = Path(__file__).resolve().parents[1] / "pyproject.toml"
 
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))["project"]["version"]
-    except Exception:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        return str(doc["project"]["version"])
+    except (OSError, KeyError, TypeError, ValueError):
         return "0+unknown"
 
 
@@ -23,8 +27,10 @@ except PackageNotFoundError:
 
 
 def data_dir() -> Path:
-    # env override
+    """Return the per-user folder for the profile, state, and logs."""
     override = os.environ.get("LINGLING_DATA_DIR")
+
     if override:
         return Path(override)
+
     return Path(tempfile.gettempdir()) / (settings.APP + settings.DATA_SUFFIX)

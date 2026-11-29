@@ -1,3 +1,5 @@
+"""Second console that renders the route log as it grows."""
+
 import json
 import os
 import subprocess
@@ -6,73 +8,192 @@ import threading
 import time
 from pathlib import Path
 
-from . import settings
+from . import settings, term, win32
 
 TITLE = settings.PROOF_TITLE
 
 
-def _c(text, code=""):
-    if not code or os.environ.get("NO_COLOR"):
-        return str(text)
-    return f"\x1b[{code}m{text}\x1b[0m"
+def _say(line: object = "") -> None:
+    """Print and flush so the proof console updates immediately."""
+    print(line, flush=True)
 
 
-def _show(event):
-    kind = event.get("kind", "")
-    clock = event.get("clock", "")
-    lane = event.get("lane", "")
-    note = event.get("note", "")
-    host = event.get("host", "")
-    port = event.get("port", 0)
-
-    if kind == "start":
-        print(_c(clock + "  session", settings.PROOF_SESSION_COLOR)
-              + "  lane " + str(lane), flush=True)
-    elif kind == "switch":
-        line = _c(clock + "  switch", settings.PROOF_SWITCH_COLOR)
-        print(line + "  " + str(note) + " -> " + str(lane), flush=True)
-    elif kind == "limit":
-        print(_c(clock + "  limit", settings.PROOF_LIMIT_COLOR)
-              + "   lane " + str(lane), flush=True)
-    elif kind == "cool":
-        print(_c(clock + "  wait", settings.PROOF_WAIT_COLOR)
-              + "    " + str(note), flush=True)
-    elif kind == "wall":
-        print(_c(clock + "  wall", settings.PROOF_LIMIT_COLOR)
-              + "    lane " + str(lane)
-              + "  " + str(note), flush=True)
-    elif kind == "request":
-        model = event.get("model") or ""
-        provider = event.get("provider") or ""
-        name = (provider + "/" + model).strip("/")
-        print(clock + "  request  lane " + str(lane) + "  " + name, flush=True)
-    elif kind == "done":
-        model = str(event.get("model") or "")
-        elapsed = str(event.get("ms") or 0)
-        print(
-            clock + "  done     lane " + str(lane) + "  "
-            + model + "  " + elapsed + " ms",
-            flush=True,
-        )
-    elif kind == "open":
-        print(
-            clock + "  tcp      lane " + str(lane) + "  "
-            + host + ":" + str(port) + "  " + str(note),
-            flush=True,
-        )
-    elif kind == "close":
-        elapsed = str(event.get("ms") or 0)
-        print(
-            clock + "  tcp      lane " + str(lane) + "  "
-            + host + ":" + str(port) + "  " + elapsed + " ms",
-            flush=True,
-        )
-    elif kind == "fail":
-        line = _c(clock + "  tcp fail", settings.PROOF_FAIL_COLOR)
-        print(line + "  lane " + str(lane) + "  " + str(note), flush=True)
+def _clock(event: dict) -> str:
+    """Format the event time, or an empty string when it was omitted."""
+    return str(event.get("clock") or "")
 
 
-def tail(path, offset=0):
+def _lane(event: dict) -> str:
+    """Format the lane field shared by most lines."""
+    return "  lane " + str(event.get("lane") or "")
+
+
+def _paint(text: str, color: str) -> str:
+    """Color a label and leave everything after it plain."""
+    return term.paint(text, color)
+
+
+def _start(event: dict) -> str:
+    """Session start line."""
+    return _paint(
+        _clock(event) + "  session", settings.PROOF_SESSION_COLOR
+    ) + _lane(event)
+
+
+def _switch(event: dict) -> str:
+    """Lane switch line, showing the old lane before the new one."""
+    line = _paint(_clock(event) + "  switch", settings.PROOF_SWITCH_COLOR)
+    return (
+        line
+        + "  "
+        + str(event.get("note") or "")
+        + " -> "
+        + str(event.get("lane") or "")
+    )
+
+
+def _limit(event: dict) -> str:
+    """Render a request that hit the provider limit."""
+    return _paint(
+        _clock(event) + "  limit", settings.PROOF_LIMIT_COLOR
+    ) + _lane(event)
+
+
+def _cool(event: dict) -> str:
+    """Render a deliberate wait before the next attempt."""
+    return (
+        _paint(_clock(event) + "  wait", settings.PROOF_WAIT_COLOR)
+        + "    "
+        + str(event.get("note") or "")
+    )
+
+
+def _wall(event: dict) -> str:
+    """Render a walled lane, with the note that named it."""
+    line = _paint(_clock(event) + "  wall", settings.PROOF_LIMIT_COLOR)
+    return line + _lane(event) + "  " + str(event.get("note") or "")
+
+
+def _request(event: dict) -> str:
+    """One model request, tagged with provider and model."""
+    model = str(event.get("model") or "")
+    provider = str(event.get("provider") or "")
+    name = (provider + "/" + model).strip("/")
+    return _clock(event) + "  request" + _lane(event) + "  " + name
+
+
+def _done(event: dict) -> str:
+    """Render a finished request with its elapsed milliseconds."""
+    return (
+        _clock(event)
+        + "  done    "
+        + _lane(event)
+        + "  "
+        + str(event.get("model") or "")
+        + "  "
+        + str(event.get("ms") or 0)
+        + " ms"
+    )
+
+
+def _endpoint(event: dict) -> str:
+    """Return the host and port of a proxy event."""
+    host = str(event.get("host") or "")
+    port = str(event.get("port") or 0)
+    return host + ":" + port
+
+
+def _tcp(
+    event: dict,
+    tail: str,
+    label: str = "  tcp     ",
+    color: str = "",
+) -> str:
+    """Render one proxy connection line with an optional colored label."""
+    head = _clock(event) + label
+
+    if color:
+        head = _paint(head, color)
+
+    return head + _lane(event) + "  " + tail
+
+
+def _tcp_open(event: dict) -> str:
+    """Render a proxy connection that reached its remote host."""
+    tail = _endpoint(event) + "  " + str(event.get("note") or "")
+    return _tcp(event, tail)
+
+
+def _tcp_close(event: dict) -> str:
+    """Render a proxy connection that ended normally."""
+    tail = _endpoint(event) + "  " + str(event.get("ms") or 0) + " ms"
+    return _tcp(event, tail)
+
+
+def _tcp_fail(event: dict) -> str:
+    """Render a proxy connection that never opened."""
+    return _tcp(
+        event,
+        str(event.get("note") or ""),
+        "  tcp fail",
+        settings.PROOF_FAIL_COLOR,
+    )
+
+
+SHOW = {
+    "start": _start,
+    "switch": _switch,
+    "limit": _limit,
+    "cool": _cool,
+    "wall": _wall,
+    "request": _request,
+    "done": _done,
+    "open": _tcp_open,
+    "close": _tcp_close,
+    "fail": _tcp_fail,
+}
+
+
+def _show(event: dict) -> None:
+    """Render one event; unknown kinds are ignored."""
+    formatter = SHOW.get(str(event.get("kind") or ""))
+
+    if formatter:
+        _say(formatter(event))
+
+
+def _event(line: bytes) -> dict | None:
+    """Decode one log line, or None when it is not a JSON object."""
+    try:
+        event = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+    return event if isinstance(event, dict) else None
+
+
+def _drain(path: Path, position: int) -> int:
+    """Print complete lines from position and return the new position."""
+    with path.open("rb") as file:
+        file.seek(position)
+
+        while True:
+            line = file.readline()
+
+            if not line.endswith(b"\n"):
+                break
+
+            position = file.tell()
+            event = _event(line)
+
+            if event is not None:
+                _show(event)
+
+    return position
+
+
+def tail(path, offset: int = 0) -> int:
+    """Follow a log file and print each event as it lands."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(exist_ok=True)
@@ -84,96 +205,82 @@ def tail(path, offset=0):
 
             if size < position:
                 position = 0
-
             if size > position:
-                with path.open("rb") as file:
-                    file.seek(position)
-                    while True:
-                        line = file.readline()
-                        if not line.endswith(b"\n"):
-                            break
-                        position = file.tell()
-                        try:
-                            event = json.loads(line.decode("utf-8"))
-                        except (UnicodeDecodeError, ValueError):
-                            continue
-                        if isinstance(event, dict):
-                            try:
-                                _show(event)
-                            except Exception:
-                                pass
+                position = _drain(path, position)
 
             time.sleep(settings.PROOF_POLL)
     except (KeyboardInterrupt, OSError):
         return 0
 
 
-def spawn(path, offset=0):
+def spawn(path, offset: int = 0):
+    """Open the proof console in its own window on Windows."""
     if os.name != "nt":
         return None
 
-    module = __package__ + ".proof"
     cmd = [
         sys.executable,
         "-B",
         "-m",
-        module,
+        __package__ + ".proof",
         str(path),
         str(offset),
         str(os.getpid()),
     ]
 
     try:
-        return subprocess.Popen(
-            cmd,
-            creationflags=settings.CREATE_NEW_CONSOLE,
-        )
-    except OSError:
+        return subprocess.Popen(cmd, creationflags=settings.CREATE_NEW_CONSOLE)
+    except OSError as exc:
+        term.warn("proof console", exc)
         return None
 
 
-def _watch_parent(pid):
-    if os.name != "nt":
-        return
+def _watch_parent(pid: int) -> None:
+    """Close the proof console when the main process exits."""
+    handle = win32.open_process(pid)
+
+    if not handle:
+        os._exit(0)
 
     try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-    except Exception:
-        return
-
-    try:
-        handle = kernel32.OpenProcess(settings.PROCESS_QUERY, False, pid)
-        if not handle:
-            os._exit(0)
-
-        try:
-            kernel32.WaitForSingleObject(handle, -1)
-        finally:
-            kernel32.CloseHandle(handle)
-    except Exception:
-        return
+        win32.wait(handle, -1)
+    finally:
+        win32.close(handle)
 
     os._exit(0)
 
 
-def main():
+def _argument(index: int, default: int) -> int:
+    """Read an optional integer argument with a clear failure."""
+    if len(sys.argv) <= index:
+        return default
+
+    try:
+        return int(sys.argv[index])
+    except ValueError:
+        raise SystemExit("not a number: " + sys.argv[index]) from None
+
+
+def main() -> int:
+    """Entry point for the proof console process."""
     if len(sys.argv) < 2:
-        print("usage: " + __package__ + ".proof <log> [offset] [parent]")
+        _say("usage: " + __package__ + ".proof <log> [offset] [parent]")
         return 1
 
     if os.name == "nt":
         try:
             import ctypes
+
             ctypes.windll.kernel32.SetConsoleTitleW(TITLE)
-        except Exception:
-            pass
+        except (AttributeError, OSError) as exc:
+            term.warn("proof title", exc)
 
-    print(TITLE)
-    print(sys.argv[1])
-    print("")
+    _say(TITLE)
+    _say(sys.argv[1])
+    _say()
 
-    parent = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    parent = _argument(3, 0)
+
     if parent:
         thread = threading.Thread(
             target=_watch_parent,
@@ -182,7 +289,7 @@ def main():
         )
         thread.start()
 
-    return tail(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 0)
+    return tail(sys.argv[1], _argument(2, 0))
 
 
 if __name__ == "__main__":
