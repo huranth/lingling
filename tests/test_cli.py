@@ -29,15 +29,24 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("start a session", output)
         self.assertIn("setup --reset", output)
+        self.assertNotIn(settings.APP + " update", output)
 
-    def test_version_prints_the_running_version(self):
-        """Version reads the package version and the cached hint."""
-        with patch("lingling.update.cached_hint") as hint:
-            code, output = self.run_cli(["--version"])
+    def test_version_prints_only_the_version(self):
+        """Version reads the package version and nothing else."""
+        code, output = self.run_cli(["--version"])
 
         self.assertEqual(code, 0)
-        self.assertIn(settings.APP, output)
-        hint.assert_called_once()
+        self.assertEqual(
+            output.strip(), settings.APP + " " + cli.__version__
+        )
+
+    def test_update_command_points_at_the_session(self):
+        """The old update command explains where updates happen now."""
+        code, output = self.run_cli(["update"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("updates itself", output)
+        self.assertIn("start a session", output)
 
     def test_missing_opencode_stops_before_setup(self):
         """A missing OpenCode is named before any profile work."""
@@ -60,41 +69,20 @@ class DispatchTest(unittest.TestCase):
         self.assertIn("pid 42", output)
 
 
-class SessionOrderTest(unittest.TestCase):
-    """Offer an update before the session lock."""
+class SessionTest(unittest.TestCase):
+    """Start a session directly; the update runs after it ends."""
 
-    def run_session(self, owner):
-        """Run a session with the offer at the given lock owner."""
+    def test_session_goes_straight_to_the_lock(self):
+        """No launch prompt stands between the user and OpenCode."""
         with (
             temp_dir() as folder,
             patch("lingling.cli.shutil.which", return_value="opencode"),
             patch("lingling.cli.data_dir", return_value=Path(folder)),
-            patch("lingling.cli.profile.complete", return_value=True),
-            patch("lingling.cli.lock.owner", return_value=owner),
-            patch(
-                "lingling.cli.update.launch_prompt",
-                return_value=9,
-            ) as offer,
-            patch("lingling.cli._locked", return_value=9) as locked,
+            patch("lingling.cli._locked", return_value=5) as locked,
         ):
             code = cli.main([])
 
-        return code, offer, locked
-
-    def test_update_offer_runs_before_the_lock(self):
-        """A restarting update returns before the lock is claimed."""
-        code, offer, locked = self.run_session(0)
-
-        self.assertEqual(code, 9)
-        offer.assert_called_once()
-        locked.assert_not_called()
-
-    def test_live_session_skips_the_offer(self):
-        """Another running session must not be disturbed."""
-        code, offer, locked = self.run_session(123)
-
-        self.assertEqual(code, 9)
-        offer.assert_not_called()
+        self.assertEqual(code, 5)
         locked.assert_called_once()
 
 

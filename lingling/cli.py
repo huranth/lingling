@@ -14,7 +14,6 @@ from . import (
     setup,
     term,
     tunnel,
-    update,
 )
 
 HELP = "\n".join(
@@ -26,7 +25,6 @@ HELP = "\n".join(
         f"{settings.NETWORK} profile",
         f"    {settings.APP} setup --reset   remove the old profile,",
         "then run setup again",
-        f"    {settings.APP} update          install the newest build",
         f"    {settings.APP} uninstall       remove the profile and tunnel",
         "",
         "The first launch runs setup automatically.",
@@ -130,12 +128,6 @@ def _session(args: list[str]) -> int:
         return 1
 
     folder = data_dir()
-
-    if profile.complete(folder) and not lock.owner(folder):
-        code = update.launch_prompt(folder, args)
-        if code is not None:
-            return code
-
     return _locked(folder, lambda: _start(folder, args, opencode))
 
 
@@ -147,12 +139,16 @@ def main(argv: list[str]) -> int:
     if first in ("setup", "--setup"):
         return _setup(args[1:])
     if first in ("update", "--update"):
-        return update.update_command(args[1:])
+        print(
+            settings.APP
+            + " updates itself -- start a session; when a newer version "
+            "is found it asks before installing it."
+        )
+        return 0
     if first in ("uninstall", "--uninstall"):
         return _uninstall(args[1:])
     if first in ("--version", "-v"):
         print(settings.APP + " " + __version__)
-        update.cached_hint(data_dir())
         return 0
     if first in ("--help", "-h"):
         print(HELP)

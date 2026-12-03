@@ -1,46 +1,22 @@
-"""Check for a newer Lingling and install it at the right moment."""
+"""Check for a newer Lingling at launch and install it after the session."""
 
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
-import sysconfig
+import threading
 import time
-from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from . import data_dir, net, settings, store, term
+from . import net, settings, term
 
 ENV_MODE = "LINGLING_UPDATE"
-ENV_NO_CHECK = "LINGLING_NO_UPDATE_CHECK"
-ENV_URL = "LINGLING_UPDATE_URL"
-ENV_CMD = "LINGLING_UPDATE_CMD"
-VERSION = re.compile(r"[vV]?\d+\.\d+\.\d+(?:\.post\d+)?(?:\+[\w.-]+)?")
-
-UPDATE_HELP = f"""
-{settings.APP} update -- move to the newest {settings.APP}
-
-    {settings.APP} update            check, then install after exit
-    {settings.APP} update --check    name the newest version, change nothing
-    {settings.APP} update --now      install in this process
-
-On launch, auto mode checks before the session starts. A newer build is
-offered, and Y installs it and restarts into it. notify mode only prints
-the version. off skips the check. Offline is silent.
-
-The update command hands the install to a small helper. It waits for
-this process to end, then runs pip. Use --now to install in this process.
-
-    LINGLING_UPDATE=auto     offer, install, and restart on launch (default)
-    LINGLING_UPDATE=notify   check and notice only
-    LINGLING_UPDATE=off      do not check
-    LINGLING_UPDATE_URL=...  another manifest endpoint
-    LINGLING_UPDATE_CMD=...  your own install command
-"""
+VERSION = re.compile(
+    r"[vV]?\d+\.\d+\.\d+(?:\.post\d+)?(?:\+[\w.-]+)?"
+)
 
 # The helper is stand-alone on purpose: pipx and uv launch it from a base
 # interpreter that cannot import the installed package.
@@ -57,7 +33,7 @@ cmd = sys.argv[2:]
 
 
 def wait_seconds(raw):
-    """Time cap."""
+    """Return a bounded wait in seconds."""
     default = float(os.environ["LINGLING_HELPER_WAIT"])
     limit = float(os.environ["LINGLING_HELPER_MAX"])
     try:
@@ -70,7 +46,7 @@ def wait_seconds(raw):
 
 
 def gone():
-    """True once the launcher pid has exited."""
+    """Return True once the launcher pid has exited."""
     if os.name != "nt":
         try:
             os.kill(pid, 0)
@@ -79,7 +55,7 @@ def gone():
             return True
 
     handle = ctypes.windll.kernel32.OpenProcess(
-        int(os.environ["LINGLING_PROCESS_WAIT"], 0), False, pid)
+        int(os.environ["LINGLING_PROCESS_WAIT"]), False, pid)
     if not handle:
         return True
     try:
@@ -89,7 +65,8 @@ def gone():
         ctypes.windll.kernel32.CloseHandle(handle)
 
 
-deadline = time.time() + wait_seconds(os.environ.get("LINGLING_HELPER_WAIT"))
+deadline = time.time() + wait_seconds(
+    os.environ.get("LINGLING_HELPER_WAIT"))
 poll = float(os.environ["LINGLING_HELPER_POLL"])
 
 while time.time() < deadline:
@@ -97,7 +74,8 @@ while time.time() < deadline:
         break
     time.sleep(poll)
 else:
-    print("launcher still alive after the wait budget -- not installing")
+    print("lingling is still running after the wait budget -- "
+          "not installing")
     sys.exit(0)
 
 print("running: %s" % " ".join(cmd), flush=True)
@@ -121,31 +99,6 @@ def _version_text(value) -> str | None:
 
     value = value.strip()
     return value if VERSION.fullmatch(value) else None
-
-
-def _safe_info(info: dict) -> dict:
-    """Keep only the manifest fields the client understands."""
-    result = dict(info)
-
-    for name in ("latest", "min_supported"):
-        result[name] = _version_text(info.get(name))
-
-    for name in ("notice", "url", "source"):
-        value = info.get(name)
-        result[name] = value.strip() if isinstance(value, str) else None
-
-    return result
-
-
-def _blank_info() -> dict:
-    """Return the manifest shape with nothing filled in."""
-    return {
-        "latest": None,
-        "min_supported": None,
-        "notice": None,
-        "url": None,
-        "source": None,
-    }
 
 
 def key(version: str) -> tuple[int, int, int, int, int]:
@@ -191,36 +144,22 @@ def current_version() -> str:
     return __version__
 
 
-def mode() -> str:
-    """Return the selected update behavior: auto, notify, or off."""
+def enabled() -> bool:
+    """Return False only when the user turned automatic updates off."""
     raw = (os.environ.get(ENV_MODE) or "").strip().lower()
-
-    if raw in ("off", "0", "no", "false", "none", "disable", "disabled"):
-        return "off"
-    if raw in ("notify", "check", "notice", "warn", "only"):
-        return "notify"
-
-    return "auto"
-
-
-def manifest_url() -> str:
-    """Return the manifest endpoint, with any environment override."""
-    return (os.environ.get(ENV_URL) or "").strip() or settings.MANIFEST_URL
+    return raw not in (
+        "off",
+        "0",
+        "no",
+        "false",
+        "none",
+        "disable",
+        "disabled",
+    )
 
 
-def _override_cmd() -> list[str]:
-    """Return the user's install command, split without a shell."""
-    raw = (os.environ.get(ENV_CMD) or "").strip()
-
-    if not raw:
-        return []
-
-    parts = shlex.split(raw, posix=(os.name != "nt"))
-    return [part.strip('"') for part in parts if part.strip('"')]
-
-
-def _get_json(url: str, timeout: float, quiet: bool = False):
-    """Fetch one JSON document; None on any network or format failure."""
+def _json(url: str, timeout: float):
+    """Fetch one JSON document; None on a network or format failure."""
     try:
         body = net.get(
             url,
@@ -228,227 +167,98 @@ def _get_json(url: str, timeout: float, quiet: bool = False):
             headers={"User-Agent": f"{settings.PACKAGE}/{current_version()}"},
         )
         return json.loads(body)
-    except (OSError, ValueError) as exc:
-        if not quiet:
-            term.warn("update fetch", exc)
+    except (OSError, ValueError):
+        # An offline launch is normal; the next launch tries again.
         return None
 
 
-def _from_manifest(timeout: float, quiet: bool = False) -> dict | None:
-    """Read the project manifest; None when it has nothing useful."""
-    doc = _get_json(manifest_url(), timeout, quiet)
-
-    if (
-        not isinstance(doc, dict)
-        or doc.get("schema") != settings.UPDATE_SCHEMA
-    ):
-        return None
-
-    info = _blank_info()
-
-    for name in ("latest", "min_supported", "notice", "url"):
-        info[name] = doc.get(name) or None
-
-    info = _safe_info(info)
-
-    if not info["latest"] and not info["notice"]:
-        return None
-
-    info["source"] = "manifest"
-    return info
-
-
-def _from_registry(timeout: float, quiet: bool = False) -> dict | None:
-    """Read the package registry; None when it cannot name a version."""
-    doc = _get_json(settings.PYPI_URL, timeout, quiet)
+def _from_manifest(timeout: float) -> str | None:
+    """Return the version in the project manifest, when it is valid."""
+    doc = _json(settings.MANIFEST_URL, timeout)
 
     if not isinstance(doc, dict):
         return None
-
-    registry = doc.get("info")
-    latest = None
-
-    if isinstance(registry, dict):
-        latest = _version_text(registry.get("version"))
-
-    if not latest:
+    if doc.get("schema") != settings.UPDATE_SCHEMA:
         return None
 
-    info = _blank_info()
-    info["latest"] = latest
-    info["source"] = settings.REGISTRY_SOURCE
-    return info
+    return _version_text(doc.get("latest"))
 
 
-def _lookup(timeout: float, quiet: bool = False) -> dict:
-    """Ask the manifest, then the registry; the manifest wins."""
-    manifest = _from_manifest(timeout, quiet)
-    info = _blank_info()
+def _from_registry(timeout: float) -> str | None:
+    """Return the newest version published on the package registry."""
+    doc = _json(settings.PYPI_URL, timeout)
+    info = doc.get("info") if isinstance(doc, dict) else None
+
+    if not isinstance(info, dict):
+        return None
+
+    return _version_text(info.get("version"))
+
+
+def latest(timeout: float = settings.UPDATE_TIMEOUT) -> str | None:
+    """Return the newest published version, or None when unknown."""
+    deadline = time.monotonic() + timeout
+    manifest = _from_manifest(max(0.1, deadline - time.monotonic()))
 
     if manifest:
-        if manifest["latest"]:
-            return manifest
-        info = manifest
+        return manifest
 
-    registry = _from_registry(timeout, quiet)
+    remaining = deadline - time.monotonic()
 
-    if registry:
-        registry["notice"] = registry["notice"] or info["notice"]
-        return registry
-
-    return info
-
-
-def _cache_path(folder) -> Path:
-    """Where the update answer is cached."""
-    return Path(folder) / settings.CACHE_NAME
-
-
-def read_cache(folder) -> dict | None:
-    """Load the cached answer, or None when it is absent or unreadable."""
-    doc = store.read_json(_cache_path(folder), None)
-
-    if not isinstance(doc, dict):
+    if remaining < 0.1:
         return None
 
-    return _safe_info(doc)
+    return _from_registry(remaining)
 
 
-def _write_cache(folder, info: dict) -> None:
-    """Cache an answer atomically, reporting a write failure."""
-    try:
-        store.write_json(
-            _cache_path(folder),
-            dict(info, checked_at=int(time.time())),
+def newer(timeout: float = settings.UPDATE_TIMEOUT) -> str | None:
+    """Return the newest published version when it beats this build."""
+    candidate = latest(timeout)
+
+    if candidate and is_newer(candidate, current_version()):
+        return candidate
+
+    return None
+
+
+class Lookup:
+    """A quiet background request for the newest published version."""
+
+    def __init__(self) -> None:
+        """Start with no answer yet."""
+        self.latest: str | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self, timeout: float = settings.UPDATE_TIMEOUT) -> "Lookup":
+        """Start the daemon thread and return this lookup."""
+        self.thread = threading.Thread(
+            target=self._run,
+            args=(timeout,),
+            name="update-lookup",
+            daemon=True,
         )
-    except OSError as exc:
-        term.warn("update cache", exc)
+        self.thread.start()
+        return self
+
+    def wait(self, timeout: float | None = None) -> None:
+        """Wait for the lookup, without blocking forever."""
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+    def _run(self, timeout: float) -> None:
+        """Ask the sources once; a failure leaves the answer empty."""
+        try:
+            self.latest = newer(timeout)
+        except (OSError, ValueError) as exc:
+            term.warn("update check", exc)
 
 
-def check(
-    folder,
-    force: bool = False,
-    timeout: float = settings.UPDATE_TIMEOUT,
-    quiet: bool = False,
-) -> dict:
-    """Return an update answer, using a fresh cache unless forced."""
-    if not force:
-        cached = read_cache(folder)
+def start() -> Lookup | None:
+    """Start a check unless automatic updates are off."""
+    if not enabled():
+        return None
 
-        if fresh(cached):
-            return dict(cached or {})
-
-    info = _lookup(timeout, quiet)
-    _write_cache(folder, info)
-    return dict(info, checked_at=int(time.time()))
-
-
-def _ttl(info: dict) -> float:
-    """How long this kind of answer stays fresh."""
-    if behind(info):
-        return settings.UPDATE_CACHE_TTL
-    if info.get("latest"):
-        return settings.UPDATE_UP_TTL
-
-    return settings.UPDATE_FAIL_TTL
-
-
-def fresh(info: dict | None, now: float | None = None) -> bool:
-    """Return True when a cached answer is still within its lifetime."""
-    if not isinstance(info, dict):
-        return False
-
-    try:
-        age = (now if now is not None else time.time()) - float(
-            info.get("checked_at") or 0
-        )
-    except (TypeError, ValueError):
-        return False
-
-    return 0 <= age < _ttl(info)
-
-
-def behind(info: dict | None, current: str | None = None) -> bool:
-    """Return True when this build is older than the latest or floor."""
-    if not isinstance(info, dict):
-        return False
-
-    info = _safe_info(info)
-    current = current or current_version()
-
-    if is_newer(info.get("latest"), current):
-        return True
-
-    floor = info.get("min_supported")
-
-    if not floor or str(floor) == current:
-        return False
-
-    return not is_newer(current, str(floor))
-
-
-def _version_lines(
-    info: dict, current: str, mode_name: str | None
-) -> list[str]:
-    """Return the update line, or the minimum-version warning."""
-    floor = info.get("min_supported")
-
-    if floor and not is_newer(current, str(floor)) and str(floor) != current:
-        return [
-            f"{settings.NAME} {current} is older than the supported floor "
-            f"{floor}."
-        ]
-
-    latest = info.get("latest")
-
-    if not is_newer(latest, current):
-        return []
-
-    headline = f"{settings.NAME} {latest} is available (you have {current})."
-
-    if mode_name == "auto":
-        return [headline]
-
-    return [headline, f"Run: {settings.APP} update"]
-
-
-def notice_lines(
-    info: dict | None,
-    current: str | None = None,
-    mode_name: str | None = None,
-) -> list[str]:
-    """List lines that tell the user a newer build exists."""
-    if not isinstance(info, dict):
-        return []
-    if mode_name == "off" or not behind(info, current):
-        return []
-
-    info = _safe_info(info)
-    current = current or current_version()
-    lines = []
-    notice = (info.get("notice") or "").strip()
-
-    if notice:
-        lines.append(notice)
-
-    lines.extend(_version_lines(info, current, mode_name))
-    return lines
-
-
-def _say(stream, line: str) -> None:
-    """Write one notice, tolerating a closed stream."""
-    with suppress(OSError):
-        stream.write(line + "\n")
-        stream.flush()
-
-
-def cached_hint(folder, stream=None) -> None:
-    """Print a hint from the cache without touching the network."""
-    stream = stream or sys.stderr
-    mode_name = "off" if mode() == "off" else "notify"
-
-    for line in notice_lines(read_cache(folder), mode_name=mode_name):
-        _say(stream, line)
+    return Lookup().start()
 
 
 def install_method() -> str:
@@ -470,13 +280,16 @@ def install_method() -> str:
     return settings.PIP
 
 
-def upgrade_command() -> list[str]:
-    """Return the command that installs the newest release."""
-    override = _override_cmd()
+def _package_spec(version: str | None) -> str:
+    """Pin a published version, or leave the package unpinned."""
+    if version and _version_text(version):
+        return settings.PACKAGE + "==" + version
 
-    if override:
-        return override
+    return settings.PACKAGE
 
+
+def upgrade_command(version: str | None = None) -> list[str]:
+    """Return the command that installs the offered release."""
     method = install_method()
 
     if method == settings.PIPX_LABEL:
@@ -497,123 +310,9 @@ def upgrade_command() -> list[str]:
         settings.PIP,
         "install",
         "--upgrade",
-        settings.PACKAGE,
+        "--no-cache-dir",
+        _package_spec(version),
     ]
-
-
-def scripts_dir() -> Path:
-    """Return the folder that holds console launchers."""
-    try:
-        path = sysconfig.get_path("scripts")
-    except (KeyError, OSError):
-        path = ""
-
-    if path:
-        return Path(path)
-
-    return Path(sys.executable or "").parent
-
-
-def _running_launcher() -> Path | None:
-    """Return the launcher being replaced, when this run is it."""
-    if os.name != "nt":
-        return None
-
-    exe = scripts_dir() / (settings.APP + ".exe")
-
-    if not exe.is_file():
-        return None
-
-    name = Path(sys.argv[0] or "").name.lower()
-    names = (settings.APP, settings.APP + ".exe")
-    return exe if name in names else None
-
-
-def sweep_launcher_leftovers() -> None:
-    """Delete parked launchers left by an interrupted install."""
-    if os.name != "nt":
-        return
-
-    try:
-        stale = scripts_dir().glob(
-            settings.APP + ".exe" + settings.OLD_SUFFIX + "*"
-        )
-    except OSError as exc:
-        term.warn("launcher sweep", exc)
-        return
-
-    for path in stale:
-        with suppress(OSError):
-            path.unlink()
-
-
-def _restore(launcher: Path | None, parked: Path | None) -> None:
-    """Put the launcher back when the install did not replace it."""
-    if parked is None or launcher is None:
-        return
-
-    if launcher.exists():
-        with suppress(OSError):
-            parked.unlink()
-        return
-
-    try:
-        os.replace(parked, launcher)
-    except OSError as exc:
-        print("could not restore the launcher: " + str(parked))
-        term.warn("launcher restore", exc)
-
-
-def run_install(timeout: float = settings.INSTALL_TIMEOUT) -> None:
-    """Install in this process, parking the running launcher first."""
-    argv = upgrade_command()
-    launcher = _running_launcher()
-    parked = None
-
-    if launcher is not None:
-        target = launcher.with_name(
-            f"{launcher.name}{settings.OLD_SUFFIX}{os.getpid()}"
-        )
-
-        try:
-            os.replace(launcher, target)
-            parked = target
-        except OSError as exc:
-            print(
-                "could not park the running launcher -- close "
-                + settings.APP
-                + " and use: "
-                + settings.APP
-                + " update"
-            )
-            term.warn("launcher park", exc)
-            return
-
-    try:
-        result = subprocess.run(
-            argv,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-        )
-
-        if result.returncode != 0:
-            term.warn("install", "exit " + str(result.returncode))
-    except (OSError, subprocess.SubprocessError) as exc:
-        term.warn("install", exc)
-
-    _restore(launcher, parked)
-
-
-def installed_version() -> str | None:
-    """Return the version installed on disk, or None when unreadable."""
-    try:
-        from importlib.metadata import version as _v
-
-        return _v(settings.PACKAGE)
-    except Exception as exc:
-        term.warn("installed version", exc)
-        return None
 
 
 def helper_python() -> str:
@@ -651,12 +350,12 @@ def _log_handle(folder):
         return None
 
 
-def _helper_env(delay: float | None) -> dict[str, str]:
+def _helper_env() -> dict[str, str]:
     """Environment the stand-alone helper needs."""
     env = dict(os.environ)
     env.update(
         {
-            "LINGLING_HELPER_WAIT": str(delay or settings.HELPER_WAIT),
+            "LINGLING_HELPER_WAIT": str(settings.HELPER_WAIT),
             "LINGLING_HELPER_POLL": str(settings.HELPER_POLL),
             "LINGLING_HELPER_MAX": str(settings.HELPER_MAX),
             "LINGLING_PROCESS_WAIT": str(settings.PROCESS_WAIT),
@@ -699,9 +398,9 @@ def _log_header(log) -> None:
         term.warn("update log", exc)
 
 
-def spawn_deferred(folder, delay: float | None = None):
-    """Schedule the install to run after this process exits."""
-    argv = upgrade_command()
+def schedule(folder, version: str | None = None) -> int | None:
+    """Start a detached installer that waits for this process to exit."""
+    argv = upgrade_command(version)
 
     if not argv:
         return None
@@ -714,7 +413,7 @@ def spawn_deferred(folder, delay: float | None = None):
     cmd = [helper_python(), "-c", _HELPER, str(os.getpid()), *argv]
 
     try:
-        proc = _spawn_helper(cmd, _helper_env(delay), log)
+        proc = _spawn_helper(cmd, _helper_env(), log)
 
         if proc is not None:
             _log_header(log)
@@ -723,150 +422,3 @@ def spawn_deferred(folder, delay: float | None = None):
             log.close()
 
     return proc.pid if proc is not None else None
-
-
-def restart(args: Sequence[str] = ()) -> int:
-    """Start the installed build again with the same arguments."""
-    cmd = [sys.executable or settings.PYTHON, "-m", settings.PACKAGE, *args]
-
-    try:
-        return subprocess.call(cmd)
-    except OSError as exc:
-        term.warn("restart", exc)
-        return 1
-
-
-def _install_and_restart(
-    info: dict, current: str, args: Sequence[str]
-) -> int | None:
-    """Install the offered build, then start it; None keeps the session."""
-    latest = info.get("latest") or "the newest release"
-    print("Updating " + settings.NAME + " to " + latest + "...")
-    run_install()
-    after = installed_version()
-
-    if not after or not is_newer(after, current):
-        print("Update failed; starting " + current + ".")
-        return None
-
-    print("Updated to " + after + ". Starting...")
-    return restart(args)
-
-
-def launch_prompt(folder, args: Sequence[str] = ()) -> int | None:
-    """Offer a newer build before launch, then restart into it on yes."""
-    choice = mode()
-
-    if choice == "off" or os.environ.get(ENV_NO_CHECK):
-        return None
-
-    info = check(folder, timeout=settings.UPDATE_TIMEOUT, quiet=True)
-    current = current_version()
-    tty = sys.stdin.isatty()
-    style = "auto" if choice == "auto" and tty else "notify"
-
-    for line in notice_lines(info, current, style):
-        print(line)
-
-    if choice != "auto" or not tty:
-        return None
-    if not behind(info, current):
-        return None
-    if not term.confirm("Update before starting? [Y/n] "):
-        return None
-
-    return _install_and_restart(info, current, args)
-
-
-def _report(current: str, info: dict) -> None:
-    """Print the installed and available versions."""
-    latest = info.get("latest")
-    source = info.get("source") or "unknown"
-
-    print(f"  installed  {current}")
-
-    if latest:
-        print(f"  available  {latest}  ({source})")
-        return
-
-    print(
-        "  available  unknown -- "
-        + manifest_url()
-        + " and "
-        + settings.REGISTRY_NAME
-        + " both did not answer"
-    )
-
-
-def _install_now(latest: str) -> int:
-    """Install in this process and verify that the version moved."""
-    current = current_version()
-    print("  installing " + latest + " in this process ...")
-    run_install()
-    after = installed_version()
-
-    if after and key(after) > key(current):
-        print(f"  done -- {after} is installed. Relaunch to ride it.")
-        return 0
-
-    print(f"  the install did not take (still {after or current}).")
-    print(
-        "  Run it from a fresh shell:\n    " + settings.APP + " update --now"
-    )
-    return 1
-
-
-def _schedule(latest: str, quiet: bool) -> int:
-    """Hand the install to a helper that waits for this process."""
-    pid = spawn_deferred(data_dir())
-
-    if pid is None:
-        print("  could not schedule the install.")
-        print("  Run it yourself:\n    " + " ".join(upgrade_command()))
-        return 1
-
-    print(
-        f"  scheduled -- {latest} installs when this {settings.APP} exits "
-        f"(helper pid {pid})."
-    )
-
-    if not quiet:
-        print(f"  progress: {Path(data_dir()) / settings.UPDATE_LOG}")
-
-    return 0
-
-
-def update_command(rest: Sequence[str]) -> int:
-    """Update flow: report, then install now or after exit."""
-    args = list(rest)
-
-    if "--help" in args or "-h" in args:
-        print(UPDATE_HELP)
-        return 0
-
-    sweep_launcher_leftovers()
-    folder = data_dir()
-    current = current_version()
-    info = check(folder, force=True)
-    _report(current, info)
-
-    if not info.get("latest"):
-        print("  could not reach the update servers -- nothing was changed.")
-        print("  install by hand:  " + " ".join(upgrade_command()))
-        return 1
-
-    if not behind(info, current):
-        print("  you are on the newest " + settings.APP + " -- nothing to do.")
-        return 0
-
-    latest = info.get("latest") or "the newest release"
-
-    if "--check" in args:
-        print("  run `" + settings.APP + " update` to install it.")
-        return 0
-
-    if "--now" in args:
-        return _install_now(latest)
-
-    quiet = "-q" in args or "--quiet" in args
-    return _schedule(latest, quiet)

@@ -1,12 +1,14 @@
 """Route helpers: lanes, commands, environment, and cleanup."""
 
+import io
 import json
 import os
 import subprocess
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lingling import route, settings, state
 from tests.support import temp_dir
@@ -225,3 +227,142 @@ class StopTest(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertTrue(child.terminated)
+
+
+NO_CHECK = object()
+
+
+class SessionUpdateTest(unittest.TestCase):
+    """Check at launch, ask, then install only after a yes."""
+
+    def make_session(self):
+        """Build the smallest Session the update path touches."""
+        session = object.__new__(route.Session)
+        session.folder = Path("/tmp")
+        session.child = None
+        session.proof = None
+        session.check = None
+        session.pending_update = None
+        session.offered = False
+        return session
+
+    def run_session(
+        self, latest=NO_CHECK, code=0, effect=None, answer=True
+    ):
+        """Run a session with the update boundary mocked."""
+        session = self.make_session()
+        check = None if latest is NO_CHECK else Mock(latest=latest)
+        tty = answer is not None
+        output = io.StringIO()
+        start, stop, warn = Mock(), Mock(), Mock()
+        launch = Mock(return_value=Mock())
+        begin = Mock(return_value=check)
+        schedule = Mock(return_value=3, side_effect=effect)
+        confirm = Mock(return_value=bool(answer))
+
+        with (
+            patch.object(route.Session, "start", start),
+            patch.object(route.Session, "launch", launch),
+            patch("lingling.route.update.start", begin),
+            patch("lingling.route._wait", return_value=code),
+            patch.object(route.Session, "stop", stop),
+            patch("lingling.route.update.schedule", schedule),
+            patch("lingling.route.term.warn", warn),
+            patch("lingling.route._interactive", return_value=tty),
+            patch("lingling.route.term.confirm", confirm),
+            redirect_stdout(output),
+        ):
+            result = session.run()
+
+        return SimpleNamespace(
+            result=result,
+            check=check,
+            output=output,
+            start=start,
+            launch=launch,
+            stop=stop,
+            begin=begin,
+            schedule=schedule,
+            warn=warn,
+            confirm=confirm,
+        )
+
+    def test_accepted_update_does_not_stop_the_session(self):
+        """The session still starts and runs when the update is accepted."""
+        run = self.run_session("9.0.0", 7)
+
+        self.assertEqual(run.result, 7)
+        run.start.assert_called_once()
+        run.launch.assert_called_once()
+        run.begin.assert_called_once_with()
+        run.check.wait.assert_called_once()
+        run.stop.assert_called_once()
+        run.confirm.assert_called_once()
+        self.assertIn("after this session", run.confirm.call_args.args[0])
+        run.schedule.assert_called_once_with(Path("/tmp"), "9.0.0")
+        self.assertIn("9.0.0", run.output.getvalue())
+        self.assertIn("is available", run.output.getvalue())
+
+    def test_quiet_modes_start_without_scheduling(self):
+        """No newer build and no check both leave the session alone."""
+        cases = (("no update", None), ("no check", NO_CHECK))
+
+        for label, latest in cases:
+            with self.subTest(label=label):
+                run = self.run_session(latest)
+
+                self.assertEqual(run.result, 0)
+                run.launch.assert_called_once()
+                run.schedule.assert_not_called()
+                run.confirm.assert_not_called()
+                self.assertEqual(run.output.getvalue(), "")
+
+    def test_schedule_failure_keeps_the_session_result_and_stops(self):
+        """A failed schedule never hides the result or skips cleanup."""
+        run = self.run_session("9.0.0", 7, effect=OSError("closed"))
+
+        self.assertEqual(run.result, 7)
+        run.launch.assert_called_once()
+        run.stop.assert_called_once()
+        run.warn.assert_called_once()
+
+    def test_declined_update_is_not_installed(self):
+        """A no answer leaves the build alone and starts the session."""
+        run = self.run_session("9.0.0", 0, answer=False)
+
+        self.assertEqual(run.result, 0)
+        run.launch.assert_called_once()
+        run.confirm.assert_called_once()
+        run.schedule.assert_not_called()
+        self.assertIn("9.0.0", run.output.getvalue())
+
+    def test_no_terminal_skips_the_update(self):
+        """Without a terminal there is no safe way to ask."""
+        run = self.run_session("9.0.0", 0, answer=None)
+
+        self.assertEqual(run.result, 0)
+        run.launch.assert_called_once()
+        run.confirm.assert_not_called()
+        run.schedule.assert_not_called()
+        self.assertIn("no terminal", run.output.getvalue().lower())
+
+    def test_late_check_is_offered_after_the_session(self):
+        """A check that missed launch still gets one offer at the end."""
+        session = self.make_session()
+        session.check = Mock(latest="9.0.0")
+        output = io.StringIO()
+
+        with (
+            patch(
+                "lingling.route.update.schedule", return_value=3
+            ) as schedule,
+            patch("lingling.route.term.confirm", return_value=True) as confirm,
+            patch("lingling.route._interactive", return_value=True),
+            redirect_stdout(output),
+        ):
+            session.finish_update()
+
+        confirm.assert_called_once()
+        schedule.assert_called_once_with(Path("/tmp"), "9.0.0")
+        self.assertIn("before you go", confirm.call_args.args[0].lower())
+        self.assertIn("9.0.0", output.getvalue())

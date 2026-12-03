@@ -1,14 +1,15 @@
-"""Update versioning, caching, and notices."""
+"""Version ordering, update lookup, and the detached installer."""
 
 import io
 import os
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
-from typing import ClassVar
-from unittest.mock import patch
+from contextlib import redirect_stderr
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from lingling import settings, store, update
+from lingling import settings, update
 from tests.support import check_order, temp_dir
 
 
@@ -54,418 +55,356 @@ class VersionTest(unittest.TestCase):
         self.assertTrue(update.current_version())
 
 
-class BehindTest(unittest.TestCase):
-    """Decide whether this build needs an update."""
+class EnabledTest(unittest.TestCase):
+    """Read the automatic update switch from the environment."""
 
-    def test_newer_release_or_higher_floor_is_behind(self):
-        """A newer release or a higher floor means behind; equal does not."""
-        cases = [
-            ({"latest": "2.2.1"}, True),
-            ({"latest": "2.2.0"}, False),
-            ({"min_supported": "2.3.0"}, True),
-            ({"min_supported": "2.2.0"}, False),
-        ]
+    def test_off_words_disable_the_check(self):
+        """Every listed spelling turns updates off."""
+        words = ("off", "0", "no", "false", "none", "disable", "disabled")
 
-        for info, expected in cases:
-            with self.subTest(info=info):
-                self.assertEqual(update.behind(info, "2.2.0"), expected)
+        for word in words:
+            with patch.dict(os.environ, {update.ENV_MODE: word}):
+                self.assertFalse(update.enabled(), word)
 
-    def test_missing_info_is_not_behind(self):
-        """No answer is not a reason to nag or install."""
-        self.assertFalse(update.behind(None))
-        self.assertFalse(update.behind({}))
-
-
-class NoticeTest(unittest.TestCase):
-    """Build the lines shown on launch."""
-
-    def test_off_mode_is_silent(self):
-        """Turning checks off silences every line."""
-        info = {"latest": "9.0.0", "notice": "changed"}
-
-        self.assertEqual(update.notice_lines(info, "2.2.0", "off"), [])
-
-    def test_current_build_is_silent(self):
-        """Nothing prints when there is nothing newer."""
-        self.assertEqual(
-            update.notice_lines({"latest": "2.2.0"}, "2.2.0", "auto"),
-            [],
-        )
-
-    def test_auto_mode_offers_the_new_build(self):
-        """Auto mode names the version and leaves the prompt to launch."""
-        lines = update.notice_lines(
-            {"latest": "9.0.0", "notice": "changed"},
-            "2.2.0",
-            "auto",
-        )
-
-        self.assertEqual(
-            lines,
-            [
-                "changed",
-                "Lingling 9.0.0 is available (you have 2.2.0).",
-            ],
-        )
-
-    def test_notify_mode_adds_the_command(self):
-        """Notify mode tells the user which command to run."""
-        lines = update.notice_lines({"latest": "9.0.0"}, "2.2.0", "notify")
-
-        self.assertEqual(
-            lines,
-            [
-                "Lingling 9.0.0 is available (you have 2.2.0).",
-                "Run: lingling update",
-            ],
-        )
-
-    def test_below_floor_warns_before_any_version_offer(self):
-        """A build below the supported floor gets the stronger warning."""
-        info = {"latest": "9.0.0", "min_supported": "8.0.0"}
-
-        lines = update.notice_lines(info, "2.2.0", "auto")
-
-        self.assertEqual(
-            lines,
-            ["Lingling 2.2.0 is older than the supported floor 8.0.0."],
-        )
-
-
-class CacheTest(unittest.TestCase):
-    """Cache answers and reuse them for the right lifetime."""
-
-    def test_fresh_answer_is_reused(self):
-        """A recent answer is fresh while its lifetime holds."""
-        now = 1_000_000
-        info = {"latest": "0.0.1", "checked_at": now - 10}
-
-        self.assertTrue(update.fresh(info, now))
-
-    def test_old_answer_is_stale(self):
-        """An answer older than its lifetime is not reused."""
-        now = 1_000_000
-        info = {"latest": "0.0.1", "checked_at": now - 10_000_000}
-
-        self.assertFalse(update.fresh(info, now))
-
-    def test_bad_cache_is_not_fresh(self):
-        """Missing or malformed cache data is always stale."""
-        for value in (None, {}, {"checked_at": "later"}):
-            self.assertFalse(update.fresh(value, 1_000_000), value)
-
-    def test_write_then_read_cache(self):
-        """A written answer comes back with a checked timestamp."""
-        with temp_dir() as folder:
-            update._write_cache(folder, {"latest": "2.2.0"})
-            data = update.read_cache(folder)
-
-            assert data is not None
-            self.assertEqual(data["latest"], "2.2.0")
-            self.assertIn("checked_at", data)
-
-    def test_corrupt_cache_reads_as_missing(self):
-        """A half-written cache is not used as an answer."""
-        with temp_dir() as folder:
-            store.write_text(
-                update._cache_path(folder),
-                "{",
-            )
-
-            self.assertIsNone(update.read_cache(folder))
-
-    def test_check_reuses_a_fresh_cache(self):
-        """A cached answer avoids a second network lookup."""
-        with temp_dir() as folder:
-            with patch(
-                "lingling.update._lookup",
-                return_value={"latest": "2.2.0"},
-            ) as lookup:
-                update.check(folder, force=True)
-                update.check(folder)
-
-            self.assertEqual(lookup.call_count, 1)
-
-
-class ModeTest(unittest.TestCase):
-    """Read the update mode from the environment."""
-
-    def test_off_and_notify_words(self):
-        """Every listed spelling selects its mode."""
-        cases = [
-            ("off", ("off", "0", "no", "false", "none", "disabled")),
-            ("notify", ("notify", "check", "notice", "warn", "only")),
-        ]
-
-        for expected, words in cases:
-            for word in words:
-                with patch.dict(os.environ, {"LINGLING_UPDATE": word}):
-                    self.assertEqual(update.mode(), expected, word)
-
-    def test_default_and_unknown_are_auto(self):
-        """Anything else, including unset, is auto."""
+    def test_default_and_unknown_are_on(self):
+        """Unset or unrecognised text keeps automatic updates on."""
         for value in (None, "whatever"):
             with patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("LINGLING_UPDATE", None)
+                os.environ.pop(update.ENV_MODE, None)
 
                 if value is not None:
-                    os.environ["LINGLING_UPDATE"] = value
+                    os.environ[update.ENV_MODE] = value
 
-                self.assertEqual(update.mode(), "auto")
-
-    def test_manifest_url_override(self):
-        """The endpoint override wins over the built-in default."""
-        with patch.dict(os.environ, {"LINGLING_UPDATE_URL": "https://x.test"}):
-            self.assertEqual(update.manifest_url(), "https://x.test")
-
-    def test_install_command_override(self):
-        """A custom install command is split without a shell."""
-        with patch.dict(
-            os.environ,
-            {"LINGLING_UPDATE_CMD": "pip install lingling"},
-        ):
-            self.assertEqual(
-                update.upgrade_command(),
-                ["pip", "install", "lingling"],
-            )
+                self.assertTrue(update.enabled())
 
 
-class FetchTest(unittest.TestCase):
-    """Handle a missing update server without hiding it."""
+class ManifestTest(unittest.TestCase):
+    """Read the project manifest without trusting junk."""
 
-    def test_fetch_failure_returns_none_and_reports(self):
-        """An offline fetch is visible on stderr and yields no document."""
-        stderr = io.StringIO()
+    def test_valid_manifest_names_the_latest(self):
+        """The schema and a clean version are both required."""
+        doc = {"schema": settings.UPDATE_SCHEMA, "latest": "2.2.0.post20"}
 
-        with (
-            patch(
-                "lingling.update.net.get",
-                side_effect=OSError("offline"),
-            ),
-            redirect_stderr(stderr),
-        ):
-            self.assertIsNone(update._get_json("https://x.test", 1))
+        with patch("lingling.update._json", return_value=doc):
+            self.assertEqual(update._from_manifest(1), "2.2.0.post20")
 
-        self.assertIn("update fetch", stderr.getvalue())
+    def test_wrong_schema_is_ignored(self):
+        """A manifest from another protocol is not read."""
+        doc = {"schema": settings.UPDATE_SCHEMA + 1, "latest": "9.9.9"}
 
-    def test_quiet_fetch_failure_is_silent(self):
-        """A launch check does not print network errors."""
-        stderr = io.StringIO()
+        with patch("lingling.update._json", return_value=doc):
+            self.assertIsNone(update._from_manifest(1))
 
-        with (
-            patch(
-                "lingling.update.net.get",
-                side_effect=OSError("offline"),
-            ),
-            redirect_stderr(stderr),
-        ):
-            self.assertIsNone(
-                update._get_json("https://x.test", 1, quiet=True)
-            )
+    def test_junk_version_is_ignored(self):
+        """A non-version in the manifest is not trusted."""
+        doc = {"schema": settings.UPDATE_SCHEMA, "latest": "junk"}
 
-        self.assertEqual(stderr.getvalue(), "")
+        with patch("lingling.update._json", return_value=doc):
+            self.assertIsNone(update._from_manifest(1))
 
-    def test_manifest_wins_when_it_has_a_version(self):
+
+class RegistryTest(unittest.TestCase):
+    """Read the package registry as the fallback source."""
+
+    def test_info_version_is_used(self):
+        """The registry answer comes from info.version."""
+        doc = {"info": {"version": "2.2.0.post20"}}
+
+        with patch("lingling.update._json", return_value=doc):
+            self.assertEqual(update._from_registry(1), "2.2.0.post20")
+
+    def test_missing_info_is_ignored(self):
+        """A document without info cannot name a version."""
+        with patch("lingling.update._json", return_value={}):
+            self.assertIsNone(update._from_registry(1))
+
+
+class SourceTest(unittest.TestCase):
+    """Use the manifest first and the registry only as a fallback."""
+
+    def test_manifest_answer_stops_the_registry(self):
         """A manifest with a version never needs the registry."""
-        manifest = {
-            "latest": "2.2.1",
-            "min_supported": None,
-            "notice": None,
-            "url": None,
-            "source": "manifest",
-        }
-
         with (
-            patch("lingling.update._from_manifest", return_value=manifest),
+            patch(
+                "lingling.update._from_manifest",
+                return_value="2.2.0.post20",
+            ) as manifest,
             patch("lingling.update._from_registry") as registry,
         ):
-            info = update._lookup(1)
+            self.assertEqual(update.latest(1), "2.2.0.post20")
 
-        self.assertEqual(info["latest"], "2.2.1")
+        manifest.assert_called_once()
         registry.assert_not_called()
 
-    def test_manifest_notice_survives_a_registry_answer(self):
-        """A notice-only manifest still decorates the registry version."""
-        manifest = {
-            "latest": None,
-            "min_supported": None,
-            "notice": "changed",
-            "url": None,
-            "source": "manifest",
-        }
-        registry = {
-            "latest": "2.2.0",
-            "min_supported": None,
-            "notice": None,
-            "url": None,
-            "source": "pypi",
-        }
-
+    def test_registry_is_the_fallback(self):
+        """An empty manifest hands the remaining time to the registry."""
         with (
-            patch("lingling.update._from_manifest", return_value=manifest),
-            patch("lingling.update._from_registry", return_value=registry),
+            patch("lingling.update._from_manifest", return_value=None),
+            patch(
+                "lingling.update._from_registry",
+                return_value="2.2.0.post20",
+            ) as registry,
         ):
-            info = update._lookup(1)
+            self.assertEqual(update.latest(1), "2.2.0.post20")
 
-        self.assertEqual(info["latest"], "2.2.0")
-        self.assertEqual(info["notice"], "changed")
-        self.assertEqual(info["source"], "pypi")
+        registry.assert_called_once()
+        self.assertGreater(registry.call_args.args[0], 0)
 
-    def test_no_answer_is_unknown(self):
-        """Both sources failing leaves an honest empty answer."""
+    def test_no_source_answers(self):
+        """Both sources failing leaves an empty answer."""
         with (
             patch("lingling.update._from_manifest", return_value=None),
             patch("lingling.update._from_registry", return_value=None),
         ):
-            info = update._lookup(1)
+            self.assertIsNone(update.latest(1))
 
-        self.assertIsNone(info["latest"])
-
-
-class LaunchTest(unittest.TestCase):
-    """Offer and install a newer build before the session starts."""
-
-    INFO: ClassVar[dict] = {
-        "latest": "2.3.0",
-        "min_supported": None,
-        "notice": None,
-    }
-
-    def offer(self, **options):
-        """Run the launch offer with the network and install stubbed."""
-        choice = options.get("choice", "auto")
-        tty = options.get("tty", True)
-        answer = options.get("answer", "")
-        after = options.get("after", "2.3.0")
-        info = options.get("info", self.INFO)
-        output = io.StringIO()
-
-        with (
-            patch("lingling.update.mode", return_value=choice),
-            patch("lingling.update.check", return_value=info) as check,
-            patch(
-                "lingling.update.current_version",
-                return_value="2.2.0",
-            ),
-            patch("lingling.update.installed_version", return_value=after),
-            patch("lingling.update.run_install") as install,
-            patch("lingling.update.restart", return_value=7) as restart,
-            patch("sys.stdin.isatty", return_value=tty),
-            patch("builtins.input", return_value=answer) as ask,
-            redirect_stdout(output),
-        ):
-            code = update.launch_prompt("/tmp", ["--model", "m"])
-
-        return code, output.getvalue(), check, install, restart, ask
-
-    def test_off_mode_does_not_check(self):
-        """Off mode skips the network and prints nothing."""
-        code, output, check, _, _, _ = self.offer(choice="off")
-
-        self.assertIsNone(code)
-        self.assertEqual(output, "")
-        check.assert_not_called()
-
-    def test_notify_mode_prints_the_command(self):
-        """Notify mode prints the version and the command, never installs."""
-        code, output, _, install, _, ask = self.offer(choice="notify")
-
-        self.assertIsNone(code)
-        self.assertIn(
-            "Lingling 2.3.0 is available (you have 2.2.0).",
-            output,
-        )
-        self.assertIn("Run: lingling update", output)
-        install.assert_not_called()
-        ask.assert_not_called()
-
-    def test_non_tty_auto_prints_the_command(self):
-        """A scripted launch never blocks on a prompt."""
-        code, output, _, install, _, ask = self.offer(tty=False)
-
-        self.assertIsNone(code)
-        self.assertIn("Run: lingling update", output)
-        install.assert_not_called()
-        ask.assert_not_called()
-
-    def test_current_build_is_silent(self):
-        """No prompt when the installed build is current."""
-        code, output, _, _, _, ask = self.offer(info={"latest": "2.2.0"})
-
-        self.assertIsNone(code)
-        self.assertEqual(output, "")
-        ask.assert_not_called()
-
-    def test_yes_installs_and_restarts(self):
-        """Enter accepts the offer and relaunches the new build."""
-        code, output, check, install, restart, _ = self.offer()
-
-        self.assertEqual(code, 7)
-        self.assertTrue(check.call_args.kwargs["quiet"])
-        install.assert_called_once()
-        restart.assert_called_once_with(["--model", "m"])
-        self.assertIn("Updated to 2.3.0.", output)
-
-    def test_no_continues_without_installing(self):
-        """Declining starts the current build."""
-        code, _, _, install, restart, _ = self.offer(answer="n")
-
-        self.assertIsNone(code)
-        install.assert_not_called()
-        restart.assert_not_called()
-
-    def test_failed_install_continues_current(self):
-        """A pip that did not move the version does not restart."""
-        code, output, _, install, restart, _ = self.offer(after="2.2.0")
-
-        self.assertIsNone(code)
-        install.assert_called_once()
-        restart.assert_not_called()
-        self.assertIn("Update failed; starting 2.2.0.", output)
-
-    def test_no_check_switch_skips_the_lookup(self):
-        """LINGLING_NO_UPDATE_CHECK silences launch even in auto mode."""
-        with (
-            patch.dict(os.environ, {update.ENV_NO_CHECK: "1"}),
-            patch("lingling.update.check") as check,
-        ):
-            self.assertIsNone(update.launch_prompt("/tmp"))
-
-        check.assert_not_called()
-
-
-class RestartTest(unittest.TestCase):
-    """Start the installed build with the same interpreter and arguments."""
-
-    def test_uses_this_interpreter_and_arguments(self):
-        """The child runs this Python and passes the session flags."""
-        cmd = [
-            sys.executable or settings.PYTHON,
-            "-m",
-            settings.PACKAGE,
-            "--model",
-            "m",
-        ]
-
-        with patch(
-            "lingling.update.subprocess.call",
-            return_value=7,
-        ) as call:
-            self.assertEqual(update.restart(["--model", "m"]), 7)
-
-        call.assert_called_once_with(cmd)
-
-    def test_spawn_failure_is_reported(self):
-        """A failed restart says so and returns a failure code."""
+    def test_network_failure_is_quiet(self):
+        """An offline launch prints nothing and tries again next time."""
         stderr = io.StringIO()
 
         with (
             patch(
-                "lingling.update.subprocess.call",
-                side_effect=OSError("boom"),
+                "lingling.update.net.get",
+                side_effect=OSError("offline"),
             ),
             redirect_stderr(stderr),
         ):
-            self.assertEqual(update.restart(), 1)
+            self.assertIsNone(update._json("https://x.test", 1))
 
-        self.assertIn("restart: boom", stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+
+
+class NewerTest(unittest.TestCase):
+    """Offer a build only when it is actually newer than this one."""
+
+    def test_newer_version_is_returned(self):
+        """A newer published build is the answer."""
+        with (
+            patch(
+                "lingling.update.latest",
+                return_value="2.2.0.post20",
+            ),
+            patch(
+                "lingling.update.current_version",
+                return_value="2.2.0.post19",
+            ),
+        ):
+            self.assertEqual(update.newer(1), "2.2.0.post20")
+
+    def test_current_version_is_not_returned(self):
+        """The build in hand is never offered again."""
+        with (
+            patch(
+                "lingling.update.latest",
+                return_value="2.2.0.post20",
+            ),
+            patch(
+                "lingling.update.current_version",
+                return_value="2.2.0.post20",
+            ),
+        ):
+            self.assertIsNone(update.newer(1))
+
+    def test_unknown_version_is_not_returned(self):
+        """No published version means nothing to offer."""
+        with patch("lingling.update.latest", return_value=None):
+            self.assertIsNone(update.newer(1))
+
+
+class LookupTest(unittest.TestCase):
+    """Run one quiet lookup and keep its answer."""
+
+    def test_lookup_records_the_answer(self):
+        """The lookup stores whatever the sources return."""
+        lookup = update.Lookup()
+
+        with patch("lingling.update.newer", return_value="9.0.0"):
+            lookup._run(1)
+
+        self.assertEqual(lookup.latest, "9.0.0")
+
+    def test_lookup_failure_is_reported(self):
+        """An unexpected lookup failure warns instead of killing the run."""
+        lookup = update.Lookup()
+
+        with (
+            patch("lingling.update.newer", side_effect=OSError("offline")),
+            patch("lingling.update.term.warn") as warn,
+        ):
+            lookup._run(1)
+
+        self.assertIsNone(lookup.latest)
+        warn.assert_called_once()
+
+    def test_start_is_none_when_off(self):
+        """Off mode starts no thread."""
+        with patch("lingling.update.enabled", return_value=False):
+            self.assertIsNone(update.start())
+
+    def test_start_returns_the_started_lookup(self):
+        """The caller gets the object it can wait on and read."""
+        lookup = Mock()
+
+        with (
+            patch("lingling.update.enabled", return_value=True),
+            patch("lingling.update.Lookup") as factory,
+        ):
+            factory.return_value.start.return_value = lookup
+            self.assertIs(update.start(), lookup)
+
+        factory.return_value.start.assert_called_once_with()
+
+
+class CommandTest(unittest.TestCase):
+    """Build the exact install command for the offered release."""
+
+    def test_pip_command_pins_the_offered_version(self):
+        """The exact release is installed without the pip cache."""
+        with patch(
+            "lingling.update.install_method", return_value=settings.PIP
+        ):
+            command = update.upgrade_command("9.0.0")
+
+        self.assertEqual(
+            command,
+            [
+                sys.executable or settings.PYTHON,
+                "-m",
+                settings.PIP,
+                "install",
+                "--upgrade",
+                "--no-cache-dir",
+                "lingling==9.0.0",
+            ],
+        )
+
+    def test_invalid_version_is_not_pinned(self):
+        """An unreadable version leaves the package unpinned."""
+        with patch(
+            "lingling.update.install_method", return_value=settings.PIP
+        ):
+            command = update.upgrade_command("junk")
+
+        self.assertIn(settings.PACKAGE, command)
+        self.assertNotIn("lingling==junk", command)
+
+    def test_tool_managers_upgrade_through_their_own_command(self):
+        """A pipx or uv install is upgraded through its own tool."""
+        cases = (
+            (settings.PIPX_LABEL, "/bin/pipx", ["upgrade"]),
+            (settings.UV_LABEL, "/bin/uv", ["tool", "upgrade"]),
+        )
+
+        for method, exe, action in cases:
+            with (
+                self.subTest(method=method),
+                patch(
+                    "lingling.update.install_method",
+                    return_value=method,
+                ),
+                patch(
+                    "lingling.update.shutil.which",
+                    return_value=exe,
+                ),
+            ):
+                self.assertEqual(
+                    update.upgrade_command("9.0.0"),
+                    [exe, *action, settings.PACKAGE],
+                )
+
+    def test_missing_pipx_falls_back_to_pip(self):
+        """A missing pipx never leaves the update without a command."""
+        with (
+            patch(
+                "lingling.update.install_method",
+                return_value=settings.PIPX_LABEL,
+            ),
+            patch("lingling.update.shutil.which", return_value=None),
+        ):
+            command = update.upgrade_command("9.0.0")
+
+        self.assertIn("-m", command)
+        self.assertIn("lingling==9.0.0", command)
+
+
+class ScheduleTest(unittest.TestCase):
+    """Start a detached installer that waits for this process to exit."""
+
+    def test_schedule_passes_the_offered_version(self):
+        """The helper receives the version, not a floating package."""
+        with (
+            patch(
+                "lingling.update.upgrade_command",
+                return_value=["x"],
+            ) as command,
+            patch("lingling.update._log_handle", return_value=None),
+        ):
+            self.assertIsNone(update.schedule("/tmp", version="9.0.0"))
+
+        command.assert_called_once_with("9.0.0")
+
+    def test_schedule_starts_the_helper(self):
+        """The helper command carries this pid and the install command."""
+        log = io.StringIO()
+        proc = SimpleNamespace(pid=12)
+
+        with (
+            patch(
+                "lingling.update.upgrade_command",
+                return_value=["pip", "install", "lingling==9.0.0"],
+            ),
+            patch("lingling.update._log_handle", return_value=log),
+            patch(
+                "lingling.update._spawn_helper",
+                return_value=proc,
+            ) as spawn,
+            patch(
+                "lingling.update.helper_python",
+                return_value="python",
+            ),
+            patch("lingling.update.os.getpid", return_value=99),
+        ):
+            self.assertEqual(update.schedule("/tmp", "9.0.0"), 12)
+
+        command = spawn.call_args.args[0]
+        self.assertEqual(command[:4], ["python", "-c", update._HELPER, "99"])
+        self.assertEqual(
+            command[4:],
+            ["pip", "install", "lingling==9.0.0"],
+        )
+        self.assertTrue(log.closed)
+
+    def test_schedule_reports_a_failed_helper(self):
+        """A helper that cannot start leaves no pid behind."""
+        with (
+            patch("lingling.update.upgrade_command", return_value=["x"]),
+            patch(
+                "lingling.update._log_handle",
+                return_value=io.StringIO(),
+            ),
+            patch("lingling.update._spawn_helper", return_value=None),
+        ):
+            self.assertIsNone(update.schedule("/tmp", "9.0.0"))
+
+    def test_helper_is_valid_python(self):
+        """The stand-alone helper must compile on its own."""
+        compile(update._HELPER, "<helper>", "exec")
+
+
+class TempFolderTest(unittest.TestCase):
+    """A real data folder receives the detached log."""
+
+    def test_schedule_writes_the_header(self):
+        """The log names the build that scheduled the install."""
+        with temp_dir() as folder:
+            log = update._log_handle(folder)
+
+            assert log is not None
+            update._log_header(log)
+            log.close()
+
+            path = Path(folder) / settings.UPDATE_LOG
+            text = path.read_text(encoding="utf-8")
+
+        self.assertIn(settings.APP, text)
+        self.assertIn(update.current_version(), text)

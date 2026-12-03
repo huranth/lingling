@@ -14,7 +14,6 @@ _KINDS = ("text", "int", "float", "csv", "tool")
 
 # Environment names that do not follow LINGLING_<SETTING>.
 _ALIASES = {
-    "LINGLING_CACHE": "CACHE_NAME",
     "LINGLING_OPENCODE_CONFIG": "OPENCODE_CONFIG_HOME",
     "LINGLING_PROFILE": "PROFILE_NAME",
     "LINGLING_RECOVER": "RECOVER_NAME",

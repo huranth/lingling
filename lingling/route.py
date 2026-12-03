@@ -4,12 +4,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from contextlib import suppress
 from pathlib import Path
 
-from . import profile, proof, settings, state, term
+from . import profile, proof, settings, state, term, update
 from .pool import Pool
 from .proxy import Proxy
 from .tunnel import Tunnel
@@ -196,6 +197,11 @@ def _sibling(path: Path, suffix: str) -> Path:
     return path.with_name(path.name + suffix)
 
 
+def _interactive() -> bool:
+    """Return True when a person can answer a prompt."""
+    return bool(sys.stdin) and sys.stdin.isatty()
+
+
 class Session:
     """Everything one launch owns, from the tunnel to the child process."""
 
@@ -216,7 +222,11 @@ class Session:
         self.proxy: Proxy | None = None
         self.watcher: Watcher | None = None
         self.proof: subprocess.Popen | None = None
+        self.proof_offset = 0
         self.child: subprocess.Popen | None = None
+        self.check: update.Lookup | None = None
+        self.pending_update: str | None = None
+        self.offered = False
         self.log = self.folder / settings.ROUTE_LOG
 
     def _actions(self) -> Actions:
@@ -289,7 +299,7 @@ class Session:
         )
 
     def start(self) -> None:
-        """Bring up the tunnel, proxy, watcher, and proof console."""
+        """Bring up the tunnel, proxy, and watcher."""
         self.tunnel.start()
         self.proxy = Proxy(self.lane, self.emit)
         self.proxy.start()
@@ -302,7 +312,7 @@ class Session:
         self.watcher.start()
         state.remember(self.folder, self.lane)
         self.log.touch(exist_ok=True)
-        self.proof = proof.spawn(self.log, self.log.stat().st_size)
+        self.proof_offset = self.log.stat().st_size
         self.emit("start", lane=self.lane)
 
     def launch(self):
@@ -310,6 +320,7 @@ class Session:
         if self.proxy is None:
             raise RuntimeError("proxy was not started")
 
+        self.proof = proof.spawn(self.log, self.proof_offset)
         _plugin(self.root)
         env = _env(self.root, self.proxy.url)
         print(settings.APP + ": lane " + self.lane)
@@ -353,10 +364,91 @@ class Session:
             except Exception as exc:
                 term.warn(label, exc)
 
+    def start_update(self) -> None:
+        """Start a quiet update check while the tunnel comes up."""
+        self.check = update.start()
+
+    def _notice(self, version: str) -> None:
+        """Show the one line every update offer starts with."""
+        current = update.current_version()
+        print()
+        print(f"{settings.NAME} {version} is available (you're on {current}).")
+
+    def _offer(self, version: str, question: str) -> bool:
+        """Show the notice and ask once; False when declined or headless."""
+        self._notice(version)
+        self.offered = True
+
+        if not _interactive():
+            print("Update skipped: no terminal to confirm.")
+            return False
+
+        if term.confirm(question, default=True):
+            return True
+
+        print("Skipped.")
+        return False
+
+    def confirm_update(self) -> None:
+        """Ask before the session whether to update when it ends."""
+        if self.check is None:
+            return
+
+        self.check.wait(settings.UPDATE_TIMEOUT)
+        version = self.check.latest
+
+        if not version:
+            return
+
+        if self._offer(version, "Update after this session? [Y/n] "):
+            self.pending_update = version
+            print("Updating when the session ends.")
+
+    def finish_update(self) -> None:
+        """Install the accepted build, or offer a check that arrived late."""
+        if self.check is None:
+            return
+
+        if not self.pending_update:
+            if self.offered:
+                return
+
+            self.check.wait(settings.UPDATE_TIMEOUT)
+            version = self.check.latest
+
+            if not version:
+                return
+            if not self._offer(version, "Update before you go? [Y/n] "):
+                return
+
+            self.pending_update = version
+
+        self._install_update(self.pending_update)
+
+    def _install_update(self, version: str) -> None:
+        """Start the detached install that runs after this process exits."""
+        try:
+            pid = update.schedule(self.folder, version)
+        except Exception as exc:
+            # Updates are optional; a failure must not hide the session result.
+            term.warn("update", exc)
+            return
+
+        if pid is None:
+            log = self.folder / settings.UPDATE_LOG
+            term.warn(
+                "update", "could not start the update; see " + str(log)
+            )
+            return
+
+        print(f"Updating to {version} after {settings.NAME} exits.")
+
     def run(self) -> int:
         """Start the session, wait for OpenCode, then clean up."""
         try:
+            self.start_update()
             self.start()
+            self.confirm_update()
             self.child = self.launch()
             return _wait(self.child, self.proof)
         except KeyboardInterrupt:
@@ -366,7 +458,10 @@ class Session:
             print(settings.APP + ": " + str(exc))
             return 1
         finally:
-            self.stop()
+            try:
+                self.stop()
+            finally:
+                self.finish_update()
 
 
 def run(folder, args: list[str], opencode: str) -> int:

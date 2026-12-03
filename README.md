@@ -61,17 +61,17 @@ lingling
 ```
 
 Lingling starts the tunnel, picks the first unused `/64`, and opens OpenCode
-with its own local proxy. if a newer build is out, launch offers it first; Y
-installs it and restarts into it before OpenCode opens. it spreads each lane
-to half the daily allowance before moving. a free limit spends the lane and
+with its own local proxy. at launch it checks for a newer build and asks
+before installing it; if you say yes, the install runs in the background
+after Lingling exits, so the next launch uses it. it spreads each lane to
+half the daily allowance before moving. a free limit spends the lane and
 moves to a fresh one. if that fresh lane hits the limit too, the limit
 follows the session, not the address, so Lingling stops there and burns no
-more lanes. the lane stays in place for
-the new session and Lingling opens a fresh root session with the current chat
-context first. if that fresh session is rejected too, it falls back to a
-summary handoff. the old chat stays as a backup; the new session opens in the
-same folder with the model and effort you picked. spent lanes reset at
-`00:00 UTC`.
+more lanes. the lane stays in place for the new session and Lingling opens
+a fresh root session with the current chat context first. if that fresh
+session is rejected too, it falls back to a summary handoff. the old chat
+stays as a backup; the new session opens in the same folder with the model
+and effort you picked. spent lanes reset at `00:00 UTC`.
 
 the proof log sits in the data folder -- `%TEMP%\lingling-data\route.log`
 by default.
@@ -85,7 +85,6 @@ environment variable; defaults live in `lingling/defaults.env`.
 lingling                 start a session
 lingling setup           set up or replace your Route64 profile
 lingling setup --reset   remove the old profile and run setup again
-lingling update          install the newest build
 lingling uninstall       remove the profile and tunnel
 ```
 
