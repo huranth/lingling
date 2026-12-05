@@ -5,6 +5,7 @@ import socket
 import threading
 import time
 from contextlib import suppress
+from typing import NamedTuple
 
 from . import settings, term
 
@@ -18,6 +19,21 @@ REPLY_431 = b"HTTP/1.1 431 Header Too Large\r\n\r\n"
 REPLY_405 = b"HTTP/1.1 405 Method Not Allowed\r\n\r\n"
 REPLY_200 = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 NO_IPV6 = "no IPv6 address to bind"
+
+
+class _Target(NamedTuple):
+    """Where one CONNECT request wants to go."""
+
+    host: str
+    port: int
+
+
+class _Spot(NamedTuple):
+    """One connection: the lane it used, where it went, and its start."""
+
+    lane: str
+    target: _Target
+    started: float
 
 
 def cut(sock) -> None:
@@ -144,7 +160,7 @@ class Proxy:
             head += part
 
     @staticmethod
-    def _target(head: bytes) -> tuple[str, int]:
+    def _target(head: bytes) -> _Target:
         """Parse a CONNECT target, rejecting every other method."""
         line = head.split(b"\r\n", 1)[0].decode("latin1")
         method, target, _ = line.split(" ", 2)
@@ -162,7 +178,7 @@ class Proxy:
         if not 1 <= number <= 65535:
             raise ValueError("port")
 
-        return host.strip("[]"), number
+        return _Target(host.strip("[]"), number)
 
     @staticmethod
     def _connect(host: str, port: int, lane: str):
@@ -200,9 +216,6 @@ class Proxy:
         while True:
             ready, _, _ = select.select([left, right], [], [], SELECT)
 
-            if not ready:
-                continue
-
             for sock in ready:
                 data = sock.recv(CHUNK)
 
@@ -235,47 +248,37 @@ class Proxy:
             return
 
         try:
-            host, port = self._target(head)
+            target = self._target(head)
         except ValueError:
             client.sendall(REPLY_405)
             close(client)
             return
 
-        self._serve(client, host, port, started)
+        self._serve(client, target, started)
 
-    def _serve(self, client, host: str, port: int, started: float) -> None:
+    def _serve(self, client, target: _Target, started: float) -> None:
         """Connect, acknowledge, and relay one request."""
         remote = None
-        lane = ""
+        spot = _Spot("", target, started)
         opened = False
         failed = False
 
         try:
             with self.lock:
-                lane = self.lane
+                spot = _Spot(self.lane, target, started)
                 generation = self.generation
 
-            remote = self._connect(host, port, lane)
+            remote = self._connect(target.host, target.port, spot.lane)
 
             if not self._track(client, remote, generation):
                 return
 
-            family = "ipv6" if remote.family == socket.AF_INET6 else "ipv4"
-            self._note("open", lane=lane, host=host, port=port, note=family)
             opened = True
-            client.sendall(REPLY_200)
+            self._open(client, remote, spot)
             self._pipe(client, remote)
         except (OSError, ValueError) as exc:
             failed = True
-            kind = "close" if opened else "fail"
-            self._note(
-                kind,
-                lane=lane,
-                host=host,
-                port=port,
-                ms=ms(started),
-                note="reset" if opened else str(exc),
-            )
+            self._fault(exc, spot, opened)
         finally:
             self._untrack(client, remote)
             close(client)
@@ -284,11 +287,34 @@ class Proxy:
             if opened and not failed:
                 self._note(
                     "close",
-                    lane=lane,
-                    host=host,
-                    port=port,
+                    lane=spot.lane,
+                    host=target.host,
+                    port=target.port,
                     ms=ms(started),
                 )
+
+    def _open(self, client, remote, spot: _Spot) -> None:
+        """Record the address family and let the client stream."""
+        family = "ipv6" if remote.family == socket.AF_INET6 else "ipv4"
+        self._note(
+            "open",
+            lane=spot.lane,
+            host=spot.target.host,
+            port=spot.target.port,
+            note=family,
+        )
+        client.sendall(REPLY_200)
+
+    def _fault(self, exc: Exception, spot: _Spot, opened: bool) -> None:
+        """Record a connection that was refused or dropped mid-stream."""
+        self._note(
+            "close" if opened else "fail",
+            lane=spot.lane,
+            host=spot.target.host,
+            port=spot.target.port,
+            ms=ms(spot.started),
+            note="reset" if opened else str(exc),
+        )
 
     def _track(self, client, remote, generation: int) -> bool:
         """Track a pair only when no switch happened while it connected."""

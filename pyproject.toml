@@ -41,10 +41,17 @@ target-version = "py311"
 select = ["E", "F", "W", "I", "N", "C90", "B", "SIM", "UP", "RUF", "D"]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 10
+# Same ceiling lizard uses for CCN, so both gates fail together.
+max-complexity = 8
 
 [tool.ruff.lint.pydocstyle]
 convention = "pep257"
+
+[tool.vulture]
+paths = ["lingling", "tests", "tools"]
+exclude = [".venv", ".git", ".mypy_cache", ".ruff_cache", "__pycache__"]
+# Framework and module hooks are called by the runtime, not by our code.
+ignore_names = ["__getattr__", "do_HEAD", "log_message", "handler"]
 
 [tool.mypy]
 python_version = "3.11"

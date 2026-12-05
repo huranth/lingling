@@ -11,6 +11,20 @@ export function note(where: string, error: unknown): void {
   console.error(`[lingling] ${where}: ${text}`)
 }
 
+/**
+ * Read a setting the launcher always passes to the plugins.
+ *
+ * Every knob comes from lingling's defaults.env through the bridge
+ * environment, so an empty one means OpenCode was not started by lingling.
+ */
+export function need(key: string): string {
+  const value = process.env[key]
+
+  if (!value) throw new Error(key + " is not set: start OpenCode through lingling")
+
+  return value
+}
+
 /** Split a comma-separated setting and drop blanks. */
 export function parseList(raw: string | undefined): string[] {
   return (raw || "")
@@ -24,10 +38,5 @@ export function looksLimited(text: string, markers: string[]): boolean {
   const low = text.toLowerCase()
   if (!low) return false
 
-  const marked = markers.some((marker) => low.includes(marker.toLowerCase()))
-  if (marked) return true
-
-  if (!low.includes("free")) return false
-
-  return ["limit", "exceed", "usage"].some((word) => low.includes(word))
+  return markers.some((marker) => low.includes(marker.toLowerCase()))
 }

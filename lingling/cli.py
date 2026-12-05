@@ -55,33 +55,15 @@ def _locked(folder, work: Callable[[], int]) -> int:
 
 def _remove(folder, args: list[str]) -> int:
     """Confirm, remove the tunnel, then delete the data folder."""
-    data = profile.load(folder)
+    stop = _confirm_remove(args)
 
-    if "--yes" not in args:
-        if not sys.stdin.isatty():
-            print("refusing to uninstall without --yes")
-            return 1
+    if stop is not None:
+        return stop
 
-        if not term.confirm(
-            "Remove the " + settings.NAME + " profile and tunnel? [y/N] ",
-            default=False,
-        ):
-            print("cancelled")
-            return 0
+    stop = _drop(profile.load(folder), folder)
 
-    if data:
-        try:
-            tunnel.uninstall(data["service"], folder)
-        except Exception as exc:
-            term.warn("tunnel removal", exc)
-
-    try:
-        shutil.rmtree(folder)
-    except FileNotFoundError:
-        return 0
-    except OSError as exc:
-        term.warn("data folder removal", exc)
-        return 1
+    if stop is not None:
+        return stop
 
     print(settings.NAME + " profile removed.")
     print(
@@ -91,6 +73,42 @@ def _remove(folder, args: list[str]) -> int:
         + settings.PACKAGE
     )
     return 0
+
+
+def _confirm_remove(args: list[str]) -> int | None:
+    """Ask before uninstalling; return an exit code when nothing is removed."""
+    if "--yes" in args:
+        return None
+
+    if not sys.stdin.isatty():
+        print("refusing to uninstall without --yes")
+        return 1
+
+    if not term.confirm(
+        "Remove the " + settings.NAME + " profile and tunnel? [y/N] ",
+        default=False,
+    ):
+        print("cancelled")
+        return 0
+
+    return None
+
+
+def _drop(data, folder) -> int | None:
+    """Remove the tunnel and the data folder; return a code on failure."""
+    if data:
+        # uninstall already warns and keeps going when Windows refuses.
+        tunnel.uninstall(data["service"], folder)
+
+    try:
+        shutil.rmtree(folder)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        term.warn("data folder removal", exc)
+        return 1
+
+    return None
 
 
 def _uninstall(args: list[str]) -> int:
@@ -105,16 +123,26 @@ def _setup(args: list[str]) -> int:
     return _locked(folder, lambda: setup.command(args))
 
 
-def _start(folder, args: list[str], opencode: str) -> int:
-    """Run setup first when needed, then start the session."""
-    if not profile.complete(folder) and not setup.run(folder):
-        return 1
+def _start(
+    folder, args: list[str], opencode: str, attached: bool = False
+) -> int:
+    """Run setup first when needed, then start or attach to a session."""
+    if not profile.complete(folder):
+        if attached:
+            print(
+                settings.APP
+                + ": the first Lingling is still setting up; try again."
+            )
+            return 1
 
-    return route.run(folder, args, opencode)
+        if not setup.run(folder):
+            return 1
+
+    return route.run(folder, args, opencode, attached=attached)
 
 
 def _session(args: list[str]) -> int:
-    """Find OpenCode and start a session."""
+    """Find OpenCode and start or attach to a session."""
     opencode = shutil.which(settings.OPENCODE)
 
     if opencode is None:
@@ -128,7 +156,23 @@ def _session(args: list[str]) -> int:
         return 1
 
     folder = data_dir()
-    return _locked(folder, lambda: _start(folder, args, opencode))
+    other = lock.claim(folder)
+
+    if other == 0:
+        try:
+            return _start(folder, args, opencode)
+        finally:
+            lock.release(folder)
+
+    if other > 0:
+        return _start(folder, args, opencode, attached=True)
+
+    live = lock.owner(folder)
+
+    if live:
+        return _start(folder, args, opencode, attached=True)
+
+    return _busy(0)
 
 
 def main(argv: list[str]) -> int:

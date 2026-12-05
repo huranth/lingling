@@ -14,9 +14,7 @@ from pathlib import Path
 from . import net, settings, term
 
 ENV_MODE = "LINGLING_UPDATE"
-VERSION = re.compile(
-    r"[vV]?\d+\.\d+\.\d+(?:\.post\d+)?(?:\+[\w.-]+)?"
-)
+VERSION = re.compile(r"[vV]?\d+\.\d+\.\d+(?:\.post\d+)?(?:\+[\w.-]+)?")
 
 # The helper is stand-alone on purpose: pipx and uv launch it from a base
 # interpreter that cannot import the installed package.

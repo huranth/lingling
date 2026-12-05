@@ -158,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
         """Answer HEAD with the same headers as GET."""
         self.do_GET()
 
-    def log_message(self, fmt, *args) -> None:
+    def log_message(self, _fmt, *_args) -> None:
         """Keep the function log quiet; the platform records requests."""
         return
 

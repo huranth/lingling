@@ -5,9 +5,15 @@
  * old context, then falls back to a structured summary.
  */
 
-import { existsSync, readFileSync, renameSync, unlinkSync } from "node:fs"
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { Plugin } from "@opencode/plugin/tui"
-import { looksLimited, note, parseList } from "./shared"
+import { looksLimited, need, note, parseList } from "./shared"
 
 type Ask = {
   sessionID: string
@@ -33,7 +39,7 @@ type Deps = {
 const env = process.env
 const MS = 1000
 const file = env.LINGLING_RECOVER_FILE || ""
-const name = env.LINGLING_NAME || "Lingling"
+const name = need("LINGLING_NAME")
 const poll = Number(env.LINGLING_RECOVER_POLL) * MS
 const toastTime = Number(env.LINGLING_TOAST)
 const waitTime = Number(env.LINGLING_RESCUE_WAIT) * MS
@@ -44,8 +50,29 @@ const tries = Number(env.LINGLING_RESCUE_TRIES)
 const thousand = Number(env.LINGLING_TOKENS_K)
 const claimed = env.LINGLING_CLAIMED_SUFFIX || ""
 const freeSuffix = env.LINGLING_FREE_SUFFIX || ""
-const rescueID = env.LINGLING_PLUGIN_RESCUE || "lingling.rescue"
+const rescueID = need("LINGLING_PLUGIN_RESCUE")
 const markers = parseList(env.LINGLING_LIMIT_MARKERS)
+const lift = env.LINGLING_LIFT_FILE || ""
+const haltFile = env.LINGLING_HALT_FILE || ""
+
+/** Release the watcher's wall so the rescued chat can rotate again. */
+function liftWall(): void {
+  if (!lift) return
+  try {
+    writeFileSync(lift, JSON.stringify({ at: Date.now() }))
+  } catch (failure) {
+    note("wall lift", failure)
+  }
+
+  // The wall stopped every chat, the new one included. Clearing the hold here
+  // is what lets the rescued session send its first turn.
+  if (!haltFile) return
+  try {
+    writeFileSync(haltFile, JSON.stringify({ sessions: [] }))
+  } catch (failure) {
+    note("wall halt lift", failure)
+  }
+}
 
 const SUMMARY_TEMPLATE = `You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -366,18 +393,32 @@ function limitOf(item: any): number {
   return Number(item?.limit?.context || item?.limit?.input || 0)
 }
 
+/** Read a model's advertised costs as a list. */
+function costEntries(raw: any): any[] {
+  if (Array.isArray(raw)) return raw
+  return raw ? [raw] : []
+}
+
+/** True when one cost entry charges nothing in or out. */
+function isZeroCost(entry: any): boolean {
+  return Number(entry?.input || 0) === 0 && Number(entry?.output || 0) === 0
+}
+
+/** True when the model id carries the marker for free models. */
+function hasFreeSuffix(id: string): boolean {
+  return freeSuffix !== "" && id.endsWith(freeSuffix)
+}
+
+/** True when a model advertises at least one cost, all of them zero. */
+function costsNothing(cost: any[]): boolean {
+  return cost.length > 0 && cost.every(isZeroCost)
+}
+
 /** True when a model is free to use. */
 function isFree(item: any): boolean {
   const id = String(item?.id || item?.modelID || "")
-  const raw = item?.cost
-  const cost = Array.isArray(raw) ? raw : raw ? [raw] : []
-  const freeID = freeSuffix !== "" && id.endsWith(freeSuffix)
-  const freeCost =
-    cost.length > 0 &&
-    cost.every(
-      (entry: any) =>
-        Number(entry?.input || 0) === 0 && Number(entry?.output || 0) === 0,
-    )
+  const freeID = hasFreeSuffix(id)
+  const freeCost = costsNothing(costEntries(item?.cost))
 
   return Boolean(id) && (freeID || freeCost)
 }
@@ -401,13 +442,18 @@ function modelOf(item: any): Model {
   return model
 }
 
+/** True when a model reference names both provider and model. */
+function isCompleteModel(model: Model): boolean {
+  return Boolean(model.providerID && model.id)
+}
+
 /** Read the model the user picked in the UI. */
 function chosenModel(context: any): Model | undefined {
   const current = context.ui?.model?.current?.()
   if (!current) return undefined
 
   const model = modelOf(current)
-  return model.providerID && model.id ? model : undefined
+  return isCompleteModel(model) ? model : undefined
 }
 
 /** Read the last assistant model in a list. */
@@ -419,19 +465,32 @@ function lastAssistantInfo(items: any[]): any {
   return undefined
 }
 
+/** True when a value can be read as a record. */
+function isRecord(value: any): boolean {
+  return Boolean(value) && typeof value === "object"
+}
+
+/** Read the model record a message holds, or the message itself. */
+function modelRecordOf(info: any): any {
+  return isRecord(info.model) ? info.model : info
+}
+
+/** Merge a model record and its owning message into a model reference. */
+function modelRefOf(held: any, info: any): Model {
+  return modelOf({
+    providerID: held.providerID || info.providerID,
+    modelID: held.modelID || held.id || info.modelID,
+    variant: held.variant || info.variant,
+  })
+}
+
 /** Read the model used by the last assistant message. */
 function lastModel(items: any[]): Model | undefined {
   const info = lastAssistantInfo(items)
   if (!info) return undefined
 
-  const held = info.model && typeof info.model === "object" ? info.model : info
-  const model = modelOf({
-    providerID: held.providerID || info.providerID,
-    modelID: held.modelID || held.id || info.modelID,
-    variant: held.variant || info.variant,
-  })
-
-  return model.providerID && model.id ? model : undefined
+  const model = modelRefOf(modelRecordOf(info), info)
+  return isCompleteModel(model) ? model : undefined
 }
 
 /** Pick the free model with the largest context. */
@@ -525,29 +584,59 @@ function finishedSummary(items: any[]): string {
   return done.length ? plainTextOf(done[done.length - 1]) : ""
 }
 
+/** Loop state for a poll that waits for a session to settle. */
+type Watch = {
+  running: boolean
+  checked: number
+}
+
+/** True when a session has been seen running and has now gone idle. */
+function hasSettled(watch: Watch, status: string): boolean {
+  if (status === "running") watch.running = true
+  return watch.running && status === "idle"
+}
+
+/** Read a summary once the check interval has elapsed, else an empty string. */
+async function dueSummary(
+  context: any,
+  sessionID: string,
+  watch: Watch,
+): Promise<string> {
+  if (Date.now() - watch.checked < summaryCheck) return ""
+
+  const text = finishedSummary(await messagesOf(context, sessionID))
+  watch.checked = Date.now()
+  return text
+}
+
+/** Poll a session until it settles, returning any summary seen on the way. */
+async function pollSummary(
+  context: any,
+  sessionID: string,
+  start: number,
+): Promise<string> {
+  const watch: Watch = { running: false, checked: start }
+
+  while (Date.now() - start < waitTime) {
+    const status = statusOf(context, sessionID)
+    if (hasSettled(watch, status)) break
+
+    const text = await dueSummary(context, sessionID, watch)
+    if (text) return text
+
+    await pause(summaryPoll)
+  }
+
+  return ""
+}
+
 /** Wait for a summary, then fall back to the last answer. */
 async function waitForSummary(
   context: any,
   sessionID: string,
 ): Promise<string> {
-  const start = Date.now()
-  let running = false
-  let checked = start
-
-  while (Date.now() - start < waitTime) {
-    const status = statusOf(context, sessionID)
-
-    if (status === "running") running = true
-    if (running && status === "idle") break
-
-    if (Date.now() - checked >= summaryCheck) {
-      const text = finishedSummary(await messagesOf(context, sessionID))
-      if (text) return text
-      checked = Date.now()
-    }
-
-    await pause(summaryPoll)
-  }
+  const summary = await pollSummary(context, sessionID, Date.now())
+  if (summary) return summary
 
   await pause(summaryPoll)
 
@@ -786,43 +875,77 @@ async function summaryHandoff(
   }
 }
 
-/** Offer the rescue, then hand the chat to a fresh session. */
-async function openHandoff(deps: Deps, ask: Ask): Promise<void> {
-  const context = deps.context
-  const userModel = chosenModel(context)
+/** Build the rescue question, naming the size when it is known. */
+function rescueMessage(size: number): string {
+  const human = size ? Math.round(size / thousand) + "k" : ""
+  const at = human ? " at " + human + " tokens" : ""
+
+  return (
+    "The free model stopped this session" +
+    at +
+    ". Open a fresh session with the full context? " +
+    "If that is rejected too, Lingling will summarize as a backup. " +
+    "The old chat stays unchanged."
+  )
+}
+
+/** Ask whether to open a fresh session with the full context. */
+async function confirmRescue(deps: Deps, size: number): Promise<boolean> {
+  return deps.context.ui.dialog.confirm({
+    title: deps.name + " rescue",
+    message: rescueMessage(size),
+    label: { confirm: "Continue", cancel: "Not now" },
+  })
+}
+
+/** Stop the walled chat and read both its messages and its transcript. */
+async function rescueContext(
+  context: any,
+  ask: Ask,
+): Promise<{ list: any[]; transcript: string }> {
+  // Lift the wall first: the fresh chat starts on the lane that just refused
+  // and must be allowed to move off it, or the rescue burns in place.
+  liftWall()
+
+  // Only stop the chat after the answer: declining must leave it running.
   await stopSession(context, ask.sessionID)
 
   const list = await messagesOf(context, ask.sessionID)
   const transcript = transcriptOf(list)
   if (!transcript) throw new Error("empty chat")
 
-  const size = Number(ask.size) || 0
-  const human = size ? Math.round(size / thousand) + "k" : ""
-  const at = human ? " at " + human + " tokens" : ""
-  const go = await context.ui.dialog.confirm({
-    title: deps.name + " rescue",
-    message:
-      "The free model stopped this session" +
-      at +
-      ". Open a fresh session with the full context? " +
-      "If that is rejected too, Lingling will summarize as a backup. " +
-      "The old chat stays unchanged.",
-    label: { confirm: "Continue", cancel: "Not now" },
-  })
-  if (!go) return
+  return { list, transcript }
+}
 
-  const model = userModel || lastModel(list)
-  const error = String(ask.error || "").trim()
-
+/** Try the full context handoff, reporting whether it landed. */
+async function tryFullHandoff(
+  deps: Deps,
+  transcript: string,
+  model?: Model,
+): Promise<boolean> {
   try {
     const sessionID = await fullHandoff(deps, transcript, model)
     deps.toast("New session ready", "success")
-    navigate(context, sessionID)
-    return
+    navigate(deps.context, sessionID)
+    return true
   } catch (failure) {
     note("full context handoff", failure)
     deps.toast("Full context handoff failed; summarizing as a backup...", "info")
+    return false
   }
+}
+
+/** Offer the rescue, then hand the chat to a fresh session. */
+async function openHandoff(deps: Deps, ask: Ask): Promise<void> {
+  const context = deps.context
+  const userModel = chosenModel(context)
+  if (!(await confirmRescue(deps, Number(ask.size) || 0))) return
+
+  const { list, transcript } = await rescueContext(context, ask)
+  const model = userModel || lastModel(list)
+  const error = String(ask.error || "").trim()
+
+  if (await tryFullHandoff(deps, transcript, model)) return
 
   const summary = await summarize(deps, transcript, error)
   const sessionID = await summaryHandoff(deps, summary, model)

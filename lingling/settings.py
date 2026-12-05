@@ -16,6 +16,8 @@ _KINDS = ("text", "int", "float", "csv", "tool")
 _ALIASES = {
     "LINGLING_OPENCODE_CONFIG": "OPENCODE_CONFIG_HOME",
     "LINGLING_PROFILE": "PROFILE_NAME",
+    "LINGLING_HALT": "HALT_NAME",
+    "LINGLING_LIFT": "LIFT_NAME",
     "LINGLING_RECOVER": "RECOVER_NAME",
     "LINGLING_RESET": "RESET_NAME",
     "LINGLING_RESET_LABEL": "RESET_TEXT",
@@ -139,7 +141,6 @@ PROOF_TITLE = _text("LINGLING_PROOF_TITLE", NAME + " proof")
 STOP_TEXT = _text("LINGLING_STOP_TEXT", "stop\n")
 PYPI_URL = _text("LINGLING_PYPI_URL", f"https://pypi.org/pypi/{PACKAGE}/json")
 LANE_BITS = cast(int, _VALUES["LANE_BITS"])
-LANE_SIZE = 1 << LANE_BITS
 
 # Windows exposes this variable with mixed case.
 PROGRAM_FILES_KEY = "ProgramFiles"

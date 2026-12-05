@@ -28,7 +28,7 @@ class FakeSocket:
         """Record one outgoing payload."""
         self.sent.append(data)
 
-    def shutdown(self, how):
+    def shutdown(self, _how):
         """Record one shutdown."""
         self.shutdowns += 1
 

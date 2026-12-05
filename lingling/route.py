@@ -9,12 +9,13 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import NamedTuple
 
-from . import profile, proof, settings, state, term, update
+from . import lock, profile, proof, settings, state, store, term, update
 from .pool import Pool
 from .proxy import Proxy
 from .tunnel import Tunnel
-from .watch import Actions, Signals, Watcher
+from .watch import Actions, Signals, Watcher, _Start
 
 LOCK = threading.Lock()
 
@@ -40,18 +41,30 @@ def _emit(folder):
 
 
 def _lane(folder, pool: Pool) -> str:
-    """Pick the next unspent lane after the remembered one."""
+    """Pick the freshest unspent lane, nearest after the remembered one.
+
+    Walking the pool in order lands on whatever was tried last, and a lane
+    that already answered with a limit is the worst place to start a session:
+    the first request is refused and the chat looks dead before it begins.
+    Choosing the lane that carried the least traffic today spends the quiet
+    addresses first and leaves the busy ones for later, which is also what
+    the free allowance rewards.
+    """
     data = state.load(folder)
     spent = set(data["spent"])
+    served = data.get("served", {})
     last = data.get("last")
 
     start = pool.lanes.index(last) + 1 if last in pool.lanes else 0
+    order = [
+        pool.lanes[(start + step) % len(pool.lanes)]
+        for step in range(len(pool.lanes))
+    ]
+    free = [lane for lane in order if lane not in spent]
 
-    for step in range(len(pool.lanes)):
-        lane = pool.lanes[(start + step) % len(pool.lanes)]
-
-        if lane not in spent:
-            return lane
+    if free:
+        rank = {lane: index for index, lane in enumerate(order)}
+        return min(free, key=lambda lane: (served.get(lane, 0), rank[lane]))
 
     raise RuntimeError(
         "every /"
@@ -128,6 +141,8 @@ def _bridge_env(root: Path, proxy_url: str) -> dict[str, str]:
         "LINGLING_TOAST": str(settings.TOAST_MS),
         "LINGLING_FREE_LIMIT": settings.FREE_LIMIT,
         "LINGLING_RECOVER_FILE": str(parent / settings.RECOVER_NAME),
+        "LINGLING_HALT_FILE": str(parent / settings.HALT_NAME),
+        "LINGLING_LIFT_FILE": str(parent / settings.LIFT_NAME),
         "LINGLING_CLAIMED_SUFFIX": settings.CLAIMED_SUFFIX,
         "LINGLING_FAIL_EVENTS": ",".join(settings.FAIL_EVENTS),
         "LINGLING_LIMIT_MARKERS": ",".join(settings.LIMIT_MARKERS),
@@ -202,24 +217,30 @@ def _interactive() -> bool:
     return bool(sys.stdin) and sys.stdin.isatty()
 
 
+class _Run(NamedTuple):
+    """What this launch asks OpenCode for: its flags and its program."""
+
+    args: list[str]
+    opencode: str
+
+
 class Session:
     """Everything one launch owns, from the tunnel to the child process."""
 
-    def __init__(
-        self, folder, data: dict, args: list[str], opencode: str
-    ) -> None:
+    def __init__(self, folder, data: dict, run: _Run) -> None:
         """Load the profile and prepare this run's paths and state."""
         self.folder = Path(folder)
-        self.data = data
-        self.args = list(args)
-        self.opencode = opencode
+        self.args = list(run.args)
+        self.opencode = run.opencode
+        self.attached = False
         self.pool = Pool(data["prefix"])
-        self.lane = _lane(self.folder, self.pool)
+        self.lane = ""
         self.saved = state.load(self.folder)
         self.root = self.folder / settings.UI_DIR
         self.emit = _emit(self.folder)
         self.tunnel = Tunnel(self.folder, data["service"], data["prefix"])
         self.proxy: Proxy | None = None
+        self.proxy_url: str | None = None
         self.watcher: Watcher | None = None
         self.proof: subprocess.Popen | None = None
         self.proof_offset = 0
@@ -228,6 +249,14 @@ class Session:
         self.pending_update: str | None = None
         self.offered = False
         self.log = self.folder / settings.ROUTE_LOG
+
+    @classmethod
+    def attach(cls, folder, data: dict, run: _Run) -> "Session":
+        """Build a session that reuses the owning launch's proxy."""
+        session = cls(folder, data, run)
+        session.attached = True
+        session.lane = ""
+        return session
 
     def _actions(self) -> Actions:
         """Callbacks the watcher uses to keep state and move the proxy."""
@@ -260,10 +289,10 @@ class Session:
         if old != self.proxy.lane:
             return self.proxy.lane
 
-        try:
-            next_lane = _lane(self.folder, self.pool)
-        except RuntimeError:
-            return None
+        # A spent pool has to reach the watcher: it is the only signal that
+        # the account is out, and it is what turns the next refusal into a
+        # wall instead of a silent wait on a lane that cannot serve.
+        next_lane = _lane(self.folder, self.pool)
 
         if next_lane == old:
             return old
@@ -278,6 +307,8 @@ class Session:
         switch = self.folder / settings.SWITCH_NAME
         recover = self.folder / settings.RECOVER_NAME
         reset = self.folder / settings.RESET_NAME
+        halt = self.folder / settings.HALT_NAME
+        lift = self.folder / settings.LIFT_NAME
         stale = (
             switch,
             _sibling(switch, settings.HANDLED_SUFFIX),
@@ -286,6 +317,9 @@ class Session:
             _sibling(recover, settings.CLAIMED_SUFFIX),
             reset,
             _sibling(reset, settings.HANDLED_SUFFIX),
+            halt,
+            lift,
+            _sibling(lift, settings.HANDLED_SUFFIX),
         )
 
         for item in stale:
@@ -296,18 +330,31 @@ class Session:
             switch=str(switch),
             recover=str(recover),
             reset=str(reset),
+            halt=str(halt),
+            lift=str(lift),
         )
 
     def start(self) -> None:
-        """Bring up the tunnel, proxy, and watcher."""
+        """Bring up the tunnel and proxy, or attach to the shared one."""
+        if self.attached:
+            shared = self._shared()
+            self.lane = shared["lane"]
+            self.proxy_url = shared["proxy"]
+            self.log.touch(exist_ok=True)
+            self.emit("start", lane=self.lane, note="attached")
+            return
+
+        # Picked here, not in the constructor: an attached launch joins the
+        # owner's lane and must not touch the pool at all.
+        self.lane = _lane(self.folder, self.pool)
         self.tunnel.start()
         self.proxy = Proxy(self.lane, self.emit)
         self.proxy.start()
+        self.proxy_url = self.proxy.url
         self.watcher = Watcher(
             str(self.root),
-            self.lane,
+            _Start(self.lane, self.saved.get("served", {})),
             self._actions(),
-            self.saved.get("served", {}),
         )
         self.watcher.start()
         state.remember(self.folder, self.lane)
@@ -315,14 +362,80 @@ class Session:
         self.proof_offset = self.log.stat().st_size
         self.emit("start", lane=self.lane)
 
-    def launch(self):
-        """Copy the plugin, build the environment, and start OpenCode."""
-        if self.proxy is None:
+    def _shared(self) -> dict[str, str]:
+        """Wait for the owning session to publish its proxy and lane."""
+        path = self.folder / settings.SESSION_STATE
+        deadline = time.time() + settings.TUNNEL_READY
+
+        while time.time() < deadline:
+            owner = lock.owner(self.folder)
+
+            if not owner:
+                raise RuntimeError("the first Lingling has exited")
+
+            data = store.read_json(path, {})
+
+            if data.get("pid") == owner:
+                proxy = data.get("proxy")
+                lane = data.get("lane")
+
+                if (
+                    isinstance(proxy, str)
+                    and proxy.startswith("http://")
+                    and isinstance(lane, str)
+                    and lane
+                ):
+                    return {"proxy": proxy, "lane": lane}
+
+            time.sleep(settings.TUNNEL_POLL)
+
+        raise RuntimeError("the first Lingling is still starting; try again")
+
+    def _publish(self) -> None:
+        """Publish this session's proxy so later launches can attach."""
+        if not self.proxy_url:
             raise RuntimeError("proxy was not started")
 
-        self.proof = proof.spawn(self.log, self.proof_offset)
-        _plugin(self.root)
-        env = _env(self.root, self.proxy.url)
+        store.write_json(
+            self.folder / settings.SESSION_STATE,
+            {
+                "pid": os.getpid(),
+                "proxy": self.proxy_url,
+                "lane": self.lane,
+            },
+        )
+
+    def _remove_shared(self) -> None:
+        """Remove the descriptor only when this process wrote it."""
+        path = self.folder / settings.SESSION_STATE
+        data = store.read_json(path, {})
+
+        if data.get("pid") != os.getpid():
+            return
+
+        with suppress(OSError):
+            path.unlink()
+
+    def launch(self):
+        """Copy the plugin, build the environment, and start OpenCode."""
+        proxy_url = self.proxy_url
+
+        if not proxy_url:
+            raise RuntimeError("proxy was not started")
+
+        if not self.attached:
+            if self.proxy is None:
+                raise RuntimeError("proxy was not started")
+
+            self.proof = proof.spawn(self.log, self.proof_offset)
+            _plugin(self.root)
+
+            try:
+                self._publish()
+            except OSError as exc:
+                term.warn("shared session", exc)
+
+        env = _env(self.root, proxy_url)
         print(settings.APP + ": lane " + self.lane)
         print(settings.APP + ": starting OpenCode")
 
@@ -351,6 +464,9 @@ class Session:
 
     def stop(self) -> None:
         """Stop everything started, reporting rather than hiding failures."""
+        if self.attached:
+            return
+
         steps = (
             ("watcher", self._stop_watcher),
             ("proof console", self._stop_proof),
@@ -358,14 +474,20 @@ class Session:
             ("tunnel", self.tunnel.stop),
         )
 
-        for label, step in steps:
-            try:
-                step()
-            except Exception as exc:
-                term.warn(label, exc)
+        try:
+            for label, step in steps:
+                try:
+                    step()
+                except Exception as exc:
+                    term.warn(label, exc)
+        finally:
+            self._remove_shared()
 
     def start_update(self) -> None:
         """Start a quiet update check while the tunnel comes up."""
+        if self.attached:
+            return
+
         self.check = update.start()
 
     def _notice(self, version: str) -> None:
@@ -436,9 +558,7 @@ class Session:
 
         if pid is None:
             log = self.folder / settings.UPDATE_LOG
-            term.warn(
-                "update", "could not start the update; see " + str(log)
-            )
+            term.warn("update", "could not start the update; see " + str(log))
             return
 
         print(f"Updating to {version} after {settings.NAME} exits.")
@@ -464,8 +584,13 @@ class Session:
                 self.finish_update()
 
 
-def run(folder, args: list[str], opencode: str) -> int:
-    """Run one OpenCode session on a fresh lane."""
+def run(
+    folder,
+    args: list[str],
+    opencode: str,
+    attached: bool = False,
+) -> int:
+    """Run one OpenCode session on a fresh lane, or attach to the owner."""
     data = profile.load(folder)
 
     if not data:
@@ -477,4 +602,10 @@ def run(folder, args: list[str], opencode: str) -> int:
         )
         return 1
 
-    return Session(folder, data, args, opencode).run()
+    run = _Run(list(args), opencode)
+    session = (
+        Session.attach(folder, data, run)
+        if attached
+        else Session(folder, data, run)
+    )
+    return session.run()

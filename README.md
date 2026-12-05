@@ -73,6 +73,21 @@ session is rejected too, it falls back to a summary handoff. the old chat
 stays as a backup; the new session opens in the same folder with the model
 and effort you picked. spent lanes reset at `00:00 UTC`.
 
+## Subagents cost requests
+
+every request spends the day's allowance. a subagent is requests -- a whole
+conversation's worth of them, all at once. run several and a lane empties long
+before Lingling planned to leave it, so it moves earlier, and each move is one
+lane closer to the wall.
+
+one agent at a time, or none, keeps a session running much longer on the same
+allowance. spread the work across the day instead of stacking it.
+
+the wall is not the end. Lingling stops the refused chat, opens a fresh root
+session carrying the context of the one it stopped, and falls back to a summary
+handoff if that one is refused too. the old chat stays as a backup. that rescue
+is what makes the wall survivable -- it is still worth staying away from.
+
 the proof log sits in the data folder -- `%TEMP%\lingling-data\route.log`
 by default.
 

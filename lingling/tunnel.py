@@ -362,6 +362,16 @@ def uninstall(service: str, folder) -> None:
         term.warn("tunnel removal", exc)
 
 
+def _check_spawn(proc) -> None:
+    """Fail loudly when Windows refused the elevation prompt."""
+    text = (proc.stderr + proc.stdout).strip()
+
+    if "cancel" in text.lower():
+        raise RuntimeError("admin approval was canceled")
+    if proc.returncode != 0:
+        raise RuntimeError(text or "tunnel needs admin")
+
+
 def write_status(path, state: str, note: str = "") -> None:
     """Record the guard's state for the parent process."""
     store.write_json(path, {"state": state, "note": note, "at": time.time()})
@@ -452,9 +462,9 @@ class Tunnel:
             with suppress(OSError):
                 Path(path).unlink()
 
-    def _spawn(self) -> None:
-        """Start the elevated guard process through PowerShell."""
-        args = [
+    def _guard_args(self) -> list[str]:
+        """Build the command line the elevated guard runs on."""
+        return [
             "-B",
             "-m",
             __package__ + ".tunnel",
@@ -466,7 +476,10 @@ class Tunnel:
             self.log,
             self.prefix,
         ]
-        line = subprocess.list2cmdline(args)
+
+    def _spawn(self) -> None:
+        """Start the elevated guard process through PowerShell."""
+        line = subprocess.list2cmdline(self._guard_args())
         root = Path(__file__).resolve().parents[1]
         command = (
             f"Start-Process -FilePath '{_quote(sys.executable)}' "
@@ -480,12 +493,7 @@ class Tunnel:
             text=True,
             timeout=settings.SPAWN_TIMEOUT,
         )
-        text = (proc.stderr + proc.stdout).strip()
-
-        if "cancel" in text.lower():
-            raise RuntimeError("admin approval was canceled")
-        if proc.returncode != 0:
-            raise RuntimeError(text or "tunnel needs admin")
+        _check_spawn(proc)
 
 
 def service_state(service: str) -> str:

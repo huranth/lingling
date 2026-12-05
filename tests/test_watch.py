@@ -74,14 +74,24 @@ class FindLimitTest(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(message, "Free usage limit reached.")
 
-    def test_reads_harness_text_after_an_error_finish(self):
-        """Free-limit text outside the error field still counts."""
+    def test_ignores_text_outside_the_error_fields(self):
+        """A message that merely mentions the wall is not the wall."""
         data = {"finish": "error", "note": "Free usage limit reached."}
 
-        found, message = watch.find_limit(data)
+        self.assertEqual(watch.find_limit(data), (None, ""))
 
-        self.assertTrue(found)
-        self.assertIn("free usage limit", message)
+    def test_rate_limit_on_a_free_model_is_not_a_wall(self):
+        """A 429 carries neither the type nor the wording of the free wall."""
+        data = {
+            "finish": "error",
+            "model": {"id": "deepseek-v4.1-flash-free"},
+            "error": {
+                "type": "provider.rate-limit",
+                "message": "Rate limit exceeded.",
+            },
+        }
+
+        self.assertEqual(watch.find_limit(data), (None, ""))
 
     def test_ignores_a_normal_message(self):
         """A completed message with no error is not a wall."""

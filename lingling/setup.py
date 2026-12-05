@@ -130,15 +130,20 @@ def _reset(folder) -> None:
     data = profile.load(folder)
 
     if data:
-        try:
-            tunnel.uninstall(data["service"], folder)
-        except Exception as exc:
-            term.warn("old tunnel removal", exc)
+        # uninstall already warns and keeps going when Windows refuses.
+        tunnel.uninstall(data["service"], folder)
 
     folder = Path(folder)
     saved = state.load(folder) if state.path(folder).exists() else None
     folder.mkdir(parents=True, exist_ok=True)
+    _wipe(folder)
 
+    if saved:
+        state.save(folder, saved)
+
+
+def _wipe(folder: Path) -> None:
+    """Delete everything except today's state and the session lock."""
     for item in folder.iterdir():
         if item.name in (settings.STATE_NAME, settings.SESSION_LOCK):
             continue
@@ -147,9 +152,6 @@ def _reset(folder) -> None:
             shutil.rmtree(item) if item.is_dir() else item.unlink()
         except OSError as exc:
             term.warn("reset of " + item.name, exc)
-
-    if saved:
-        state.save(folder, saved)
 
 
 def _interactive(args: list[str]) -> bool:
